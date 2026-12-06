@@ -1,0 +1,887 @@
+"""
+Central Update router handling:
+  - Commands: /start, /files, /settings, /help
+  - Incoming media uploads: audio, voice, video, video_note, audio/video documents
+  - Pending inputs: trim intervals, custom bassboost, track artist/title/cover,
+    replacement audio for video, default settings artist/title/cover
+  - Callback queries for Main Menu (`m:*`), Video Editor (`v:*`), Audio Editor (`a:*`), and `delmsg`
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from ..db import EditorSession
+from ..media.filters import (
+    AUDIO_8D_MAP,
+    CIRCLE_ALIGN_LABELS,
+    CIRCLE_BG_LABELS,
+    CIRCLE_FIT_LABELS,
+    MASTERING_MAP,
+    SLOWED_MAP,
+    VIDEO_FILTER_MAP,
+    VIDEO_SOUND_LABELS,
+)
+from ..media.probe import (
+    extract_audio_tags_and_cover,
+    parse_time_interval,
+    probe_media,
+)
+from ..rich import extract_first_photo_file_id
+from ..tg_api import UploadFile
+from ..ui.menus import (
+    build_instruction_forward_without_bot,
+    build_instruction_how_to_use,
+    build_instructions_menu,
+    build_my_files_menu,
+    build_settings_menu,
+    build_settings_prompt,
+    build_start_menu,
+)
+from .app import BotApp
+
+log = logging.getLogger(__name__)
+
+AUDIO_MIME_PREFIXES = ("audio/",)
+VIDEO_MIME_PREFIXES = ("video/",)
+AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wma"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp"}
+
+
+def _detect_media_payload(msg: dict[str, Any]) -> tuple[str, dict[str, Any], str] | None:
+    """
+    Return `(kind, tg_obj, default_ext)` if message contains editable media:
+      - kind in {"audio", "voice", "video", "video_note"}
+    """
+    if "audio" in msg:
+        obj = msg["audio"]
+        ext = Path(obj.get("file_name") or "audio.mp3").suffix or ".mp3"
+        return "audio", obj, ext.lower()
+    if "voice" in msg:
+        return "voice", msg["voice"], ".ogg"
+    if "video_note" in msg:
+        return "video_note", msg["video_note"], ".mp4"
+    if "video" in msg:
+        obj = msg["video"]
+        ext = Path(obj.get("file_name") or "video.mp4").suffix or ".mp4"
+        return "video", obj, ext.lower()
+    if "animation" in msg:
+        obj = msg["animation"]
+        ext = Path(obj.get("file_name") or "anim.mp4").suffix or ".mp4"
+        return "video", obj, ext.lower()
+    if "document" in msg:
+        doc = msg["document"]
+        mime = (doc.get("mime_type") or "").lower()
+        fname = doc.get("file_name") or ""
+        ext = Path(fname).suffix.lower()
+        if mime.startswith(AUDIO_MIME_PREFIXES) or ext in AUDIO_EXTS:
+            return "audio", doc, ext or ".mp3"
+        if mime.startswith(VIDEO_MIME_PREFIXES) or ext in VIDEO_EXTS:
+            return "video", doc, ext or ".mp4"
+    return None
+
+
+def _normalize_cover_image(src: Path, dest_jpg: Path) -> Path:
+    im = Image.open(src).convert("RGB")
+    im.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
+    dest_jpg.parent.mkdir(parents=True, exist_ok=True)
+    im.save(dest_jpg, format="JPEG", quality=90)
+    return dest_jpg
+
+
+async def handle_update(app: BotApp, update: dict[str, Any]) -> None:
+    try:
+        if "callback_query" in update:
+            await _handle_callback(app, update["callback_query"])
+        elif "message" in update:
+            await _handle_message(app, update["message"])
+    except Exception:
+        log.exception("Unhandled error processing update %s", update.get("update_id"))
+
+
+# ── Message Handling ──────────────────────────────────────────────────────────
+
+async def _handle_message(app: BotApp, msg: dict[str, Any]) -> None:
+    chat = msg.get("chat") or {}
+    if chat.get("type") != "private":
+        return
+    user = msg.get("from") or {}
+    user_id = int(user.get("id", 0))
+    chat_id = int(chat.get("id", 0))
+    if not user_id or not chat_id:
+        return
+
+    text = (msg.get("text") or "").strip()
+
+    # 1. Commands always take precedence and reset pending input states
+    if text.startswith("/"):
+        cmd = text.split()[0].split("@")[0].lower()
+        await app.db.clear_user_pending_inputs(user_id)
+        if cmd == "/start":
+            await app.api.send_rich_message(chat_id, build_start_menu())
+            return
+        if cmd == "/help":
+            await app.api.send_rich_message(chat_id, build_instructions_menu())
+            return
+        if cmd == "/settings":
+            settings = await app.db.get_user_settings(user_id)
+            await app.api.send_rich_message(chat_id, build_settings_menu(settings))
+            return
+        if cmd == "/files":
+            recs, total = await app.db.list_user_files(user_id, offset=0, limit=8)
+            await app.api.send_rich_message(chat_id, build_my_files_menu(recs, total, 0))
+            return
+
+    # 2. Check pending menu input (default settings: artist / title / cover)
+    menu_action, menu_chat_id, menu_msg_id = await app.db.get_menu_pending(user_id)
+    if menu_action:
+        handled = await _handle_menu_pending_input(app, msg, user_id, chat_id, menu_action, menu_chat_id, menu_msg_id)
+        if handled:
+            return
+
+    # 3. Check pending editor input (trim / bassboost / artist / title / cover / replace_audio)
+    pending_sess = await app.db.get_pending_session(user_id)
+    if pending_sess:
+        handled = await _handle_session_pending_input(app, msg, pending_sess)
+        if handled:
+            return
+
+    # 4. New incoming media upload (audio, voice, video, video_note, audio/video document)
+    detected = _detect_media_payload(msg)
+    if detected:
+        await _handle_media_upload(app, msg, user_id, chat_id, detected)
+        return
+
+    # 5. Friendly hint on plain text when nothing is pending
+    if text:
+        await app.api.send_rich_message(chat_id, build_start_menu())
+
+
+async def _handle_menu_pending_input(
+    app: BotApp,
+    msg: dict[str, Any],
+    user_id: int,
+    chat_id: int,
+    action: str,
+    menu_chat_id: int | None,
+    menu_msg_id: int | None,
+) -> bool:
+    # If user sends a new audio/video while editing text settings, let media upload handle it
+    if _detect_media_payload(msg):
+        await app.db.set_menu_pending(user_id, None)
+        return False
+
+    if action in ("set_art", "set_tit"):
+        text = (msg.get("text") or "").strip()
+        if not text:
+            await app.api.send_message(chat_id, "Пришлите текст или нажмите «⬅️ Назад».")
+            return True
+        if action == "set_art":
+            settings = await app.db.update_user_settings(user_id, default_artist=text[:120])
+        else:
+            settings = await app.db.update_user_settings(user_id, default_title=text[:120])
+        await app.db.set_menu_pending(user_id, None)
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        if menu_chat_id and menu_msg_id:
+            await app.api.edit_rich_message(menu_chat_id, menu_msg_id, build_settings_menu(settings))
+        else:
+            await app.api.send_rich_message(chat_id, build_settings_menu(settings))
+        return True
+
+    if action == "set_cov":
+        photos = msg.get("photo")
+        doc = msg.get("document")
+        file_id = None
+        if isinstance(photos, list) and photos:
+            file_id = photos[-1]["file_id"]
+        elif isinstance(doc, dict) and (doc.get("mime_type") or "").startswith("image/"):
+            file_id = doc["file_id"]
+        if not file_id:
+            await app.api.send_message(chat_id, "Пришлите картинку (фото) или нажмите «⬅️ Назад».")
+            return True
+
+        raw_dl = app.config.tmp_dir / f"defcov_{user_id}_{uuid.uuid4().hex[:6]}"
+        dest_jpg = app.config.files_dir / str(user_id) / "default_cover.jpg"
+        try:
+            await app.api.download_file(file_id, raw_dl)
+            _normalize_cover_image(raw_dl, dest_jpg)
+        finally:
+            raw_dl.unlink(missing_ok=True)
+
+        settings = await app.db.update_user_settings(
+            user_id,
+            default_cover_path=str(dest_jpg),
+            default_cover_file_id=None,
+        )
+        await app.db.set_menu_pending(user_id, None)
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        if menu_chat_id and menu_msg_id:
+            await app.api.edit_rich_message(menu_chat_id, menu_msg_id, build_settings_menu(settings))
+        else:
+            await app.api.send_rich_message(chat_id, build_settings_menu(settings))
+        return True
+
+    return False
+
+
+async def _handle_session_pending_input(
+    app: BotApp,
+    msg: dict[str, Any],
+    sess: EditorSession,
+) -> bool:
+    pending = sess.pending_input
+    chat_id = int(msg["chat"]["id"])
+    rec = await app.db.get_media_file(sess.file_id)
+    if not rec:
+        sess.pending_input = None
+        await app.db.save_session(sess)
+        return False
+
+    # Waiting for replacement audio in Video Editor
+    if pending == "replace_audio":
+        detected = _detect_media_payload(msg)
+        if detected and detected[0] in ("audio", "voice"):
+            _, obj, ext = detected
+            size = int(obj.get("file_size") or 0)
+            if size > app.config.max_download_mb * 1024 * 1024:
+                await app.api.send_message(
+                    chat_id, f"❌ Файл слишком большой (максимум {app.config.max_download_mb} МБ)."
+                )
+                return True
+            dest = app.config.files_dir / str(sess.user_id) / f"repaud_{sess.sid}_{uuid.uuid4().hex[:6]}{ext}"
+            await app.api.download_file(obj["file_id"], dest)
+            sess.state["sound_mode"] = "replace"
+            sess.state["replace_audio_path"] = str(dest)
+            sess.view = "main"
+            sess.pending_input = None
+            await app.api.delete_message(chat_id, int(msg["message_id"]))
+            await app.render_video_session(sess, rec)
+            return True
+        if detected:
+            # User sent a new video instead -> drop pending and process new video
+            sess.pending_input = None
+            await app.db.save_session(sess)
+            return False
+        await app.api.send_message(chat_id, "Отправьте аудиофайл или голосовое, либо нажмите «⬅️ Назад».")
+        return True
+
+    # Waiting for cover photo in Audio Editor
+    if pending == "cover":
+        photos = msg.get("photo")
+        doc = msg.get("document")
+        file_id = None
+        if isinstance(photos, list) and photos:
+            file_id = photos[-1]["file_id"]
+        elif isinstance(doc, dict) and (doc.get("mime_type") or "").startswith("image/"):
+            file_id = doc["file_id"]
+        if file_id:
+            raw_dl = app.config.tmp_dir / f"cov_{sess.sid}_{uuid.uuid4().hex[:6]}"
+            dest_jpg = app.config.files_dir / str(sess.user_id) / f"cover_{sess.sid}_{uuid.uuid4().hex[:6]}.jpg"
+            try:
+                await app.api.download_file(file_id, raw_dl)
+                _normalize_cover_image(raw_dl, dest_jpg)
+            finally:
+                raw_dl.unlink(missing_ok=True)
+            sess.state["cover_path"] = str(dest_jpg)
+            sess.preview_file_id = None
+            sess.preview_sig = None
+            sess.view = "main"
+            sess.pending_input = None
+            await app.api.delete_message(chat_id, int(msg["message_id"]))
+            await app.render_audio_session(sess, rec)
+            return True
+        if _detect_media_payload(msg):
+            sess.pending_input = None
+            await app.db.save_session(sess)
+            return False
+        await app.api.send_message(chat_id, "Пришлите картинку (фото) для обложки или нажмите «⬅️ Назад».")
+        return True
+
+    # Any other pending input expects text -> if user sends new media, start fresh editor
+    if _detect_media_payload(msg):
+        sess.pending_input = None
+        await app.db.save_session(sess)
+        return False
+
+    text = (msg.get("text") or "").strip()
+    if not text:
+        return False
+
+    if pending == "trim":
+        try:
+            start, end = parse_time_interval(text, rec.duration)
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
+            return True
+        sess.state["trim_start"] = start
+        sess.state["trim_end"] = end
+        sess.view = "main"
+        sess.pending_input = None
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        if sess.editor_type == "video":
+            await app.render_video_session(sess, rec)
+        else:
+            await app.render_audio_session(sess, rec)
+        return True
+
+    if pending == "bassboost":
+        clean = text.replace("%", "").strip()
+        if not clean.isdigit() or not (100 <= int(clean) <= 1000):
+            await app.api.send_message(chat_id, "⚠️ Введите целое число от 100 до 1000 (например: 450).")
+            return True
+        sess.state["bassboost"] = int(clean)
+        sess.view = "main"
+        sess.pending_input = None
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        if sess.editor_type == "video":
+            await app.render_video_session(sess, rec)
+        else:
+            await app.render_audio_session(sess, rec)
+        return True
+
+    if pending in ("artist", "title"):
+        sess.state[pending] = text[:120]
+        sess.view = "main"
+        sess.pending_input = None
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        await app.render_audio_session(sess, rec)
+        return True
+
+    return False
+
+
+async def _handle_media_upload(
+    app: BotApp,
+    msg: dict[str, Any],
+    user_id: int,
+    chat_id: int,
+    detected: tuple[str, dict[str, Any], str],
+) -> None:
+    kind, obj, ext = detected
+    file_size = int(obj.get("file_size") or 0)
+    max_bytes = app.config.max_download_mb * 1024 * 1024
+    if file_size > max_bytes:
+        await app.api.send_message(
+            chat_id,
+            f"❌ Файл слишком большой ({file_size / (1024 * 1024):.1f} МБ). "
+            f"Максимум для Bot API: {app.config.max_download_mb} МБ.",
+        )
+        return
+
+    status = await app.api.send_message(chat_id, "⏳ Загружаю файл...", disable_notification=True)
+    uid = uuid.uuid4().hex[:10]
+    user_dir = app.config.files_dir / str(user_id)
+    local_path = user_dir / f"{uid}{ext}"
+
+    try:
+        await app.api.download_file(obj["file_id"], local_path)
+        pr = await probe_media(local_path)
+
+        artist = pr.artist or obj.get("performer")
+        title = pr.title or obj.get("title")
+        cover_path: Path | None = None
+
+        if kind == "audio":
+            tag_art, tag_tit, extracted_cover = extract_audio_tags_and_cover(
+                local_path, user_dir / f"{uid}_cover.jpg"
+            )
+            artist = tag_art or artist
+            title = tag_tit or title
+            cover_path = extracted_cover
+
+            # Fallback to Telegram audio thumbnail if file has no embedded APIC
+            if cover_path is None:
+                thumb = obj.get("thumbnail") or obj.get("thumb")
+                if isinstance(thumb, dict) and thumb.get("file_id"):
+                    raw_th = app.config.tmp_dir / f"th_{uid}"
+                    try:
+                        await app.api.download_file(thumb["file_id"], raw_th)
+                        cover_path = _normalize_cover_image(raw_th, user_dir / f"{uid}_cover.jpg")
+                    except Exception:
+                        cover_path = None
+                    finally:
+                        raw_th.unlink(missing_ok=True)
+
+        orig_name = obj.get("file_name") or (
+            title if title else (
+                f"circle_{uid}" if kind == "video_note" else f"{kind}_{uid}"
+            )
+        )
+        rec = await app.db.add_media_file(
+            user_id=user_id,
+            kind=kind,
+            local_path=str(local_path),
+            original_name=orig_name,
+            tg_file_id=obj["file_id"],
+            duration=pr.duration or float(obj.get("duration") or 0),
+            size_bytes=pr.size_bytes or file_size,
+            width=pr.width or int(obj.get("width") or obj.get("length") or 0),
+            height=pr.height or int(obj.get("height") or obj.get("length") or 0),
+            fps=pr.fps,
+            bitrate_kbps=pr.bitrate_kbps,
+            codec=pr.codec,
+            artist=artist,
+            title=title,
+            cover_path=str(cover_path) if cover_path else None,
+            has_audio=pr.has_audio,
+            max_per_user=app.config.max_files_per_user,
+        )
+        await app.open_editor_for_record(user_id=user_id, chat_id=chat_id, rec=rec)
+    except Exception as exc:
+        log.exception("Failed handling media upload from user %s", user_id)
+        local_path.unlink(missing_ok=True)
+        await app.api.send_message(chat_id, f"❌ Не удалось открыть файл: {exc}")
+    finally:
+        if status and status.get("message_id"):
+            await app.api.delete_message(chat_id, int(status["message_id"]))
+
+
+# ── Callback Query Routing ────────────────────────────────────────────────────
+
+async def _handle_callback(app: BotApp, cb: dict[str, Any]) -> None:
+    cb_id = str(cb["id"])
+    data = str(cb.get("data") or "")
+    user_id = int((cb.get("from") or {}).get("id", 0))
+    msg = cb.get("message") or {}
+    chat_id = int((msg.get("chat") or {}).get("id", 0))
+    message_id = int(msg.get("message_id", 0))
+
+    if not data or not chat_id or not message_id:
+        await app.api.answer_callback_query(cb_id)
+        return
+
+    if data == "delmsg":
+        await app.api.answer_callback_query(cb_id)
+        await app.api.delete_message(chat_id, message_id)
+        return
+
+    if data.startswith("m:"):
+        await _handle_menu_callback(app, cb_id, data, user_id, chat_id, message_id)
+        return
+
+    if data.startswith("v:"):
+        await _handle_video_callback(app, cb_id, data, user_id, chat_id, message_id)
+        return
+
+    if data.startswith("a:"):
+        await _handle_audio_callback(app, cb_id, data, user_id, chat_id, message_id)
+        return
+
+    await app.api.answer_callback_query(cb_id)
+
+
+async def _handle_menu_callback(
+    app: BotApp,
+    cb_id: str,
+    data: str,
+    user_id: int,
+    chat_id: int,
+    message_id: int,
+) -> None:
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else "home"
+
+    if action == "home":
+        await app.db.set_menu_pending(user_id, None)
+        await app.api.answer_callback_query(cb_id)
+        await app.api.edit_rich_message(chat_id, message_id, build_start_menu())
+        return
+
+    if action == "help":
+        sub = parts[2] if len(parts) > 2 else ""
+        await app.api.answer_callback_query(cb_id)
+        if sub == "use":
+            rm = build_instruction_how_to_use()
+        elif sub == "fwd":
+            rm = build_instruction_forward_without_bot()
+        else:
+            rm = build_instructions_menu()
+        await app.api.edit_rich_message(chat_id, message_id, rm)
+        return
+
+    if action == "set":
+        sub = parts[2] if len(parts) > 2 else ""
+        settings = await app.db.get_user_settings(user_id)
+        await app.api.answer_callback_query(cb_id)
+
+        if sub == "":
+            await app.db.set_menu_pending(user_id, None)
+            await app.api.edit_rich_message(chat_id, message_id, build_settings_menu(settings))
+            return
+
+        if sub in ("art", "tit"):
+            await app.db.set_menu_pending(user_id, f"set_{sub}", chat_id, message_id)
+            await app.api.edit_rich_message(chat_id, message_id, build_settings_prompt(sub, settings))
+            return
+
+        if sub == "cov":
+            await app.db.set_menu_pending(user_id, "set_cov", chat_id, message_id)
+            files = None
+            cover_media = None
+            if settings.default_cover_file_id:
+                cover_media = settings.default_cover_file_id
+            elif settings.default_cover_path and Path(settings.default_cover_path).exists():
+                cover_media = "attach://cover"
+                files = {"cover": UploadFile(Path(settings.default_cover_path), "cover.jpg", "image/jpeg")}
+            edited = await app.api.edit_rich_message(
+                chat_id,
+                message_id,
+                build_settings_prompt("cov", settings, cover_media=cover_media),
+                files=files,
+            )
+            if files and edited:
+                fid = extract_first_photo_file_id(edited)
+                if fid:
+                    await app.db.update_user_settings(user_id, default_cover_file_id=fid)
+            return
+
+        if sub == "clr_art":
+            settings = await app.db.update_user_settings(user_id, default_artist=None)
+            await app.db.set_menu_pending(user_id, None)
+            await app.api.edit_rich_message(chat_id, message_id, build_settings_menu(settings))
+            return
+
+        if sub == "clr_tit":
+            settings = await app.db.update_user_settings(user_id, default_title=None)
+            await app.db.set_menu_pending(user_id, None)
+            await app.api.edit_rich_message(chat_id, message_id, build_settings_menu(settings))
+            return
+
+        if sub == "clr_cov":
+            if settings.default_cover_path:
+                Path(settings.default_cover_path).unlink(missing_ok=True)
+            settings = await app.db.update_user_settings(
+                user_id, default_cover_path=None, default_cover_file_id=None
+            )
+            await app.db.set_menu_pending(user_id, None)
+            await app.api.edit_rich_message(chat_id, message_id, build_settings_menu(settings))
+            return
+
+    if action == "files":
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        await app.db.set_menu_pending(user_id, None)
+        await app.api.answer_callback_query(cb_id)
+        recs, total = await app.db.list_user_files(user_id, offset=page * 8, limit=8)
+        await app.api.edit_rich_message(chat_id, message_id, build_my_files_menu(recs, total, page))
+        return
+
+    if action == "open" and len(parts) > 2 and parts[2].isdigit():
+        rec = await app.db.get_media_file(int(parts[2]))
+        if not rec or rec.user_id != user_id or not Path(rec.local_path).exists():
+            await app.api.answer_callback_query(cb_id, "Файл больше недоступен", show_alert=True)
+            return
+        await app.api.answer_callback_query(cb_id)
+        await app.open_editor_for_record(
+            user_id=user_id, chat_id=chat_id, rec=rec, replace_message_id=message_id
+        )
+        return
+
+    await app.api.answer_callback_query(cb_id)
+
+
+# ── Video Editor Callbacks ────────────────────────────────────────────────────
+
+async def _handle_video_callback(
+    app: BotApp,
+    cb_id: str,
+    data: str,
+    user_id: int,
+    chat_id: int,
+    message_id: int,
+) -> None:
+    parts = data.split(":")
+    if len(parts) < 3:
+        await app.api.answer_callback_query(cb_id)
+        return
+    sid = parts[1]
+    cmd = parts[2]
+
+    async with app.lock_for(f"s:{sid}"):
+        sess = await app.db.get_session(sid)
+        if not sess or sess.user_id != user_id:
+            await app.api.answer_callback_query(cb_id, "Сессия устарела — отправьте файл заново.", show_alert=True)
+            return
+
+        if cmd == "close":
+            await app.api.answer_callback_query(cb_id)
+            await app.db.delete_session(sid)
+            await app.api.delete_message(chat_id, message_id)
+            return
+
+        rec = await app.db.get_media_file(sess.file_id)
+        if not rec or not Path(rec.local_path).exists():
+            await app.api.answer_callback_query(cb_id, "Исходный файл был удалён.", show_alert=True)
+            return
+
+        if cmd == "go":
+            if app.is_rendering(sid):
+                await app.api.answer_callback_query(cb_id, "⏳ Уже идёт обработка...")
+                return
+            await app.api.answer_callback_query(cb_id, "⏳ Запускаю обработку...")
+            await app.run_video_export(sess, rec, preview_only=False)
+            return
+
+        if cmd == "prev":
+            if app.is_rendering(sid):
+                await app.api.answer_callback_query(cb_id, "⏳ Подождите окончания обработки...")
+                return
+            await app.api.answer_callback_query(cb_id, "👁 Генерирую превью...")
+            await app.run_video_export(sess, rec, preview_only=True)
+            return
+
+        await app.api.answer_callback_query(cb_id)
+
+        if cmd == "back":
+            sess.view = "main"
+            sess.pending_input = None
+
+        elif cmd == "fmt" and len(parts) >= 4:
+            new_fmt = parts[3]
+            if new_fmt in ("circle", "video", "gif", "voice", "mp3"):
+                sess.state["format"] = new_fmt
+
+        elif cmd == "rot":
+            sess.state["rotation"] = (int(sess.state.get("rotation", 0)) + 90) % 360
+
+        elif cmd == "mir":
+            sess.state["mirror"] = not bool(sess.state.get("mirror", False))
+
+        elif cmd == "spoil":
+            sess.state["has_spoiler"] = not bool(sess.state.get("has_spoiler", False))
+
+        elif cmd == "cfit" and len(parts) >= 4:
+            if parts[3] in CIRCLE_FIT_LABELS:
+                sess.state["circle_fit"] = parts[3]
+
+        elif cmd == "view" and len(parts) >= 4:
+            target = ":".join(parts[3:])
+            sess.view = target
+            if target == "trim":
+                sess.pending_input = "trim"
+            elif target == "bassboost":
+                sess.pending_input = "bassboost"
+            else:
+                sess.pending_input = None
+
+        elif cmd == "trim" and len(parts) >= 4:
+            preset = parts[3]
+            dur = max(1.0, rec.duration)
+            if preset == "f15":
+                sess.state["trim_start"], sess.state["trim_end"] = 0.0, min(15.0, dur)
+            elif preset == "f30":
+                sess.state["trim_start"], sess.state["trim_end"] = 0.0, min(30.0, dur)
+            elif preset == "l15":
+                sess.state["trim_start"], sess.state["trim_end"] = max(0.0, dur - 15.0), dur
+            elif preset == "l30":
+                sess.state["trim_start"], sess.state["trim_end"] = max(0.0, dur - 30.0), dur
+            elif preset == "reset":
+                sess.state["trim_start"], sess.state["trim_end"] = None, None
+            sess.view = "main"
+            sess.pending_input = None
+
+        elif cmd == "spd" and len(parts) >= 4:
+            try:
+                val = float(parts[3])
+                if 0.5 <= val <= 2.0:
+                    sess.state["speed"] = val
+            except ValueError:
+                pass
+            sess.view = "speed"
+
+        elif cmd == "spitch":
+            sess.state["speed_pitch"] = not bool(sess.state.get("speed_pitch", False))
+            sess.view = "speed"
+
+        elif cmd == "flt" and len(parts) >= 4:
+            if parts[3] in VIDEO_FILTER_MAP:
+                sess.state["vfilter"] = parts[3]
+            sess.view = "main"
+
+        elif cmd == "out" and len(parts) >= 5 and parts[3] == "s":
+            slug = parts[4]
+            if slug == "none" or app.outros.get(slug):
+                sess.state["outro"] = slug
+            sess.view = "main"
+
+        elif cmd == "snd" and len(parts) >= 4:
+            mode = parts[3]
+            if mode == "replace":
+                sess.view = "sound_wait"
+                sess.pending_input = "replace_audio"
+            elif mode in VIDEO_SOUND_LABELS:
+                sess.state["sound_mode"] = mode
+                sess.view = "main"
+                sess.pending_input = None
+
+        elif cmd == "bb" and len(parts) >= 4 and parts[3].isdigit():
+            sess.state["bassboost"] = int(parts[3])
+            sess.view = "main"
+            sess.pending_input = None
+
+        elif cmd == "cal" and len(parts) >= 4:
+            if parts[3] in CIRCLE_ALIGN_LABELS:
+                sess.state["circle_align"] = parts[3]
+            sess.view = "main"
+
+        elif cmd == "cbg" and len(parts) >= 4:
+            if parts[3] in CIRCLE_BG_LABELS:
+                sess.state["circle_bg"] = parts[3]
+            sess.view = "main"
+
+        await app.render_video_session(sess, rec)
+
+
+# ── Audio Editor Callbacks ────────────────────────────────────────────────────
+
+async def _handle_audio_callback(
+    app: BotApp,
+    cb_id: str,
+    data: str,
+    user_id: int,
+    chat_id: int,
+    message_id: int,
+) -> None:
+    parts = data.split(":")
+    if len(parts) < 3:
+        await app.api.answer_callback_query(cb_id)
+        return
+    sid = parts[1]
+    cmd = parts[2]
+
+    async with app.lock_for(f"s:{sid}"):
+        sess = await app.db.get_session(sid)
+        if not sess or sess.user_id != user_id:
+            await app.api.answer_callback_query(cb_id, "Сессия устарела — отправьте файл заново.", show_alert=True)
+            return
+
+        if cmd == "close":
+            await app.api.answer_callback_query(cb_id)
+            await app.db.delete_session(sid)
+            await app.api.delete_message(chat_id, message_id)
+            return
+
+        rec = await app.db.get_media_file(sess.file_id)
+        if not rec or not Path(rec.local_path).exists():
+            await app.api.answer_callback_query(cb_id, "Исходный файл был удалён.", show_alert=True)
+            return
+
+        if cmd == "go":
+            if app.is_rendering(sid):
+                await app.api.answer_callback_query(cb_id, "⏳ Уже идёт обработка...")
+                return
+            await app.api.answer_callback_query(cb_id, "⏳ Обрабатываю...")
+            await app.run_audio_export(sess, rec)
+            return
+
+        if cmd == "apply_def":
+            settings = await app.db.get_user_settings(user_id)
+            applied = False
+            if settings.default_artist:
+                sess.state["artist"] = settings.default_artist
+                applied = True
+            if settings.default_title:
+                sess.state["title"] = settings.default_title
+                applied = True
+            if settings.default_cover_path and Path(settings.default_cover_path).exists():
+                sess.state["cover_path"] = settings.default_cover_path
+                sess.preview_file_id = None
+                sess.preview_sig = None
+                applied = True
+            if not applied:
+                await app.api.answer_callback_query(
+                    cb_id,
+                    "Настройки по умолчанию не заданы. Настройте их в /settings!",
+                    show_alert=True,
+                )
+                return
+            await app.api.answer_callback_query(cb_id, "✅ Настройки применены")
+            await app.render_audio_session(sess, rec)
+            return
+
+        await app.api.answer_callback_query(cb_id)
+
+        if cmd == "back":
+            sess.view = "main"
+            sess.pending_input = None
+
+        elif cmd == "fmt" and len(parts) >= 4:
+            if parts[3] in ("audio", "voice"):
+                sess.state["format"] = parts[3]
+
+        elif cmd == "view" and len(parts) >= 4:
+            target = parts[3]
+            sess.view = target
+            pending_map = {
+                "bassboost": "bassboost",
+                "trim": "trim",
+                "inp_artist": "artist",
+                "inp_title": "title",
+                "inp_cover": "cover",
+            }
+            sess.pending_input = pending_map.get(target)
+
+        elif cmd == "bb" and len(parts) >= 4 and parts[3].isdigit():
+            sess.state["bassboost"] = int(parts[3])
+            sess.view = "main"
+            sess.pending_input = None
+
+        elif cmd == "mst" and len(parts) >= 4:
+            if parts[3] in MASTERING_MAP:
+                sess.state["mastering"] = parts[3]
+            sess.view = "main"
+
+        elif cmd == "slw" and len(parts) >= 4:
+            if parts[3] in SLOWED_MAP:
+                sess.state["slowed"] = parts[3]
+            sess.view = "main"
+
+        elif cmd == "8d" and len(parts) >= 4:
+            if parts[3] in AUDIO_8D_MAP:
+                sess.state["audio_8d"] = parts[3]
+            sess.view = "main"
+
+        elif cmd == "spd" and len(parts) >= 4:
+            try:
+                val = float(parts[3])
+                if 0.5 <= val <= 2.0:
+                    sess.state["speed"] = val
+            except ValueError:
+                pass
+            sess.view = "speed"
+
+        elif cmd == "spitch":
+            sess.state["speed_pitch"] = not bool(sess.state.get("speed_pitch", False))
+            sess.view = "speed"
+
+        elif cmd == "trim" and len(parts) >= 4:
+            preset = parts[3]
+            dur = max(1.0, rec.duration)
+            if preset == "f15":
+                sess.state["trim_start"], sess.state["trim_end"] = 0.0, min(15.0, dur)
+            elif preset == "f30":
+                sess.state["trim_start"], sess.state["trim_end"] = 0.0, min(30.0, dur)
+            elif preset == "l15":
+                sess.state["trim_start"], sess.state["trim_end"] = max(0.0, dur - 15.0), dur
+            elif preset == "l30":
+                sess.state["trim_start"], sess.state["trim_end"] = max(0.0, dur - 30.0), dur
+            elif preset == "reset":
+                sess.state["trim_start"], sess.state["trim_end"] = None, None
+            sess.view = "main"
+            sess.pending_input = None
+
+        elif cmd == "clr" and len(parts) >= 4:
+            fld = parts[3]
+            if fld in ("artist", "title"):
+                sess.state[fld] = None
+            elif fld == "cover":
+                sess.state["cover_path"] = None
+                sess.preview_file_id = None
+                sess.preview_sig = None
+            sess.view = "main"
+            sess.pending_input = None
+
+        await app.render_audio_session(sess, rec)

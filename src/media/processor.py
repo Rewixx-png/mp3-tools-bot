@@ -1,0 +1,452 @@
+"""
+Full async FFmpeg + Mutagen rendering pipelines for:
+  - Video Editor: circle (video_note), video, gif (muted H.264 animation), voice (OGG Opus), mp3
+  - Audio Editor: audio (MP3 with ID3 tags + cover art), voice (OGG Opus)
+  - Fast 5-second motion preview clip for `👁 Превью`
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from mutagen.id3 import APIC, ID3, TIT2, TPE1, ID3NoHeaderError
+
+from .filters import (
+    SLOWED_SPEED_MULT,
+    VIDEO_SOUND_VOLUME,
+    build_audio_effects_chain,
+    build_circle_graph,
+    build_video_transform_list,
+)
+from .outros import OutroManager
+from .preview import make_telegram_thumbnail
+from .probe import probe_media
+
+
+@dataclass
+class RenderResult:
+    path: Path
+    duration: int
+    width: int = 0
+    height: int = 0
+    thumbnail_path: Path | None = None
+
+
+async def _run_ffmpeg(cmd: list[str], label: str) -> None:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        tail = stderr.decode("utf-8", errors="replace")[-800:]
+        raise RuntimeError(f"FFmpeg failed ({label}):\n{tail}")
+
+
+def _embed_mp3_tags(
+    mp3_path: Path,
+    *,
+    artist: str | None,
+    title: str | None,
+    cover_path: Path | None,
+) -> None:
+    try:
+        tags = ID3(str(mp3_path))
+    except ID3NoHeaderError:
+        tags = ID3()
+
+    if artist:
+        tags.delall("TPE1")
+        tags.add(TPE1(encoding=3, text=artist))
+    if title:
+        tags.delall("TIT2")
+        tags.add(TIT2(encoding=3, text=title))
+    if cover_path and cover_path.exists():
+        tags.delall("APIC")
+        mime = "image/png" if cover_path.suffix.lower() == ".png" else "image/jpeg"
+        tags.add(
+            APIC(
+                encoding=3,
+                mime=mime,
+                type=3,
+                desc="Cover",
+                data=cover_path.read_bytes(),
+            )
+        )
+    tags.save(str(mp3_path), v2_version=3)
+
+
+def _compute_trim(
+    duration: float,
+    trim_start: float | None,
+    trim_end: float | None,
+    *,
+    speed: float = 1.0,
+    max_output_sec: float | None = None,
+) -> tuple[float, float | None]:
+    """Return `(ss, t)` input slice respecting optional `max_output_sec` after speed."""
+    ss = max(0.0, float(trim_start or 0.0))
+    if trim_end is not None and trim_end > ss:
+        raw_len = trim_end - ss
+    elif duration > 0:
+        raw_len = max(0.5, duration - ss)
+    else:
+        raw_len = None
+
+    if max_output_sec is not None:
+        max_raw = max_output_sec * max(0.25, speed)
+        if raw_len is None or raw_len > max_raw:
+            raw_len = max_raw
+    return ss, raw_len
+
+
+async def render_audio(
+    source_path: Path,
+    work_dir: Path,
+    *,
+    duration: float,
+    state: dict[str, Any],
+) -> RenderResult:
+    """Render Audio Editor output (either MP3 or OGG Opus voice)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    fmt = state.get("format", "audio")
+    speed = float(state.get("speed", 1.0))
+    speed_pitch = bool(state.get("speed_pitch", False))
+    bassboost = int(state.get("bassboost", 0))
+    mastering = str(state.get("mastering", "none"))
+    slowed = str(state.get("slowed", "none"))
+    audio_8d = str(state.get("audio_8d", "none"))
+    trim_start = state.get("trim_start")
+    trim_end = state.get("trim_end")
+
+    ss, raw_len = _compute_trim(duration, trim_start, trim_end)
+
+    cmd = ["ffmpeg", "-y"]
+    if ss > 0:
+        cmd += ["-ss", f"{ss:.2f}"]
+    if raw_len is not None:
+        cmd += ["-t", f"{raw_len:.2f}"]
+    cmd += ["-i", str(source_path)]
+
+    af_chain = build_audio_effects_chain(
+        speed=speed,
+        speed_pitch=speed_pitch,
+        bassboost=bassboost,
+        mastering=mastering,
+        slowed=slowed,
+        audio_8d=audio_8d,
+    )
+    if af_chain:
+        cmd += ["-af", ",".join(af_chain)]
+
+    if fmt == "voice":
+        out_path = work_dir / "voice.ogg"
+        # Preserve stereo if 8D or slowed+reverb is active; otherwise mono/stereo 48kHz Opus
+        channels = "2" if (audio_8d != "none" or slowed != "none") else "1"
+        cmd += [
+            "-vn",
+            "-c:a", "libopus",
+            "-b:a", "96k" if channels == "2" else "64k",
+            "-ar", "48000",
+            "-ac", channels,
+            "-application", "audio",
+            str(out_path),
+        ]
+        await _run_ffmpeg(cmd, "audio->voice")
+        pr = await probe_media(out_path)
+        return RenderResult(path=out_path, duration=max(1, int(round(pr.duration))))
+
+    # Output: MP3 with ID3 tags + cover art
+    out_path = work_dir / "track.mp3"
+    cmd += [
+        "-vn",
+        "-c:a", "libmp3lame",
+        "-b:a", "256k",
+        "-ar", "44100",
+        "-ac", "2",
+        str(out_path),
+    ]
+    await _run_ffmpeg(cmd, "audio->mp3")
+
+    artist = state.get("artist")
+    title = state.get("title")
+    cover_raw = state.get("cover_path")
+    cover_path = Path(cover_raw) if cover_raw and Path(cover_raw).exists() else None
+    _embed_mp3_tags(out_path, artist=artist, title=title, cover_path=cover_path)
+
+    thumb_path = None
+    if cover_path:
+        thumb_path = make_telegram_thumbnail(cover_path, work_dir / "thumb.jpg")
+
+    pr = await probe_media(out_path)
+    return RenderResult(
+        path=out_path,
+        duration=max(1, int(round(pr.duration))),
+        thumbnail_path=thumb_path,
+    )
+
+
+async def render_video(
+    source_path: Path,
+    work_dir: Path,
+    *,
+    duration: float,
+    has_audio: bool,
+    state: dict[str, Any],
+    outros: OutroManager,
+    preview_only: bool = False,
+) -> RenderResult:
+    """
+    Render Video Editor output into one of:
+      - `circle` (512x512 H.264/AAC video note, <=60s)
+      - `video`  (H.264/AAC mp4, faststart, optional outro)
+      - `gif`    (muted H.264 mp4 animation, <=30s, max 720px, <=30fps)
+      - `voice`  (OGG Opus voice extracted from video)
+      - `mp3`    (MP3 audio extracted from video)
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    fmt = state.get("format", "circle")
+    speed = float(state.get("speed", 1.0))
+    speed_pitch = bool(state.get("speed_pitch", False))
+    rotation = int(state.get("rotation", 0))
+    mirror = bool(state.get("mirror", False))
+    vfilter = str(state.get("vfilter", "none"))
+    outro_slug = state.get("outro")
+    sound_mode = str(state.get("sound_mode", "original"))
+    replace_audio_raw = state.get("replace_audio_path")
+    replace_audio = Path(replace_audio_raw) if replace_audio_raw and Path(replace_audio_raw).exists() else None
+    bassboost = int(state.get("bassboost", 0))
+    circle_fit = str(state.get("circle_fit", "crop"))
+    circle_align = str(state.get("circle_align", "center"))
+    circle_bg = str(state.get("circle_bg", "original"))
+    trim_start = state.get("trim_start")
+    trim_end = state.get("trim_end")
+
+    # ── Audio-only export from video (voice / mp3) ────────────────────────────
+    if fmt in ("voice", "mp3"):
+        audio_input = replace_audio if (sound_mode == "replace" and replace_audio) else source_path
+        if audio_input == source_path and (not has_audio or sound_mode == "mute"):
+            raise RuntimeError("В этом видео нет звуковой дорожки (или звук отключён).")
+        ss, raw_len = _compute_trim(duration, trim_start, trim_end)
+        cmd = ["ffmpeg", "-y"]
+        if ss > 0 and audio_input == source_path:
+            cmd += ["-ss", f"{ss:.2f}"]
+        if raw_len is not None:
+            cmd += ["-t", f"{raw_len:.2f}"]
+        cmd += ["-i", str(audio_input)]
+        vol = VIDEO_SOUND_VOLUME.get(sound_mode, 1.0)
+        af = build_audio_effects_chain(speed=speed, speed_pitch=speed_pitch, bassboost=bassboost, volume=vol)
+        if af:
+            cmd += ["-af", ",".join(af)]
+        if fmt == "voice":
+            out_path = work_dir / "video_voice.ogg"
+            cmd += ["-vn", "-c:a", "libopus", "-b:a", "64k", "-ar", "48000", "-ac", "1", str(out_path)]
+            await _run_ffmpeg(cmd, "video->voice")
+        else:
+            out_path = work_dir / "video_audio.mp3"
+            cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", "256k", "-ar", "44100", "-ac", "2", str(out_path)]
+            await _run_ffmpeg(cmd, "video->mp3")
+        pr = await probe_media(out_path)
+        return RenderResult(path=out_path, duration=max(1, int(round(pr.duration))))
+
+    # ── Visual export (circle / video / gif) ──────────────────────────────────
+    use_outro = (not preview_only) and bool(outro_slug and outro_slug != "none")
+    outro_spec = outros.get(outro_slug) if use_outro else None
+    outro_dur = outro_spec.duration if outro_spec else 0.0
+
+    if preview_only:
+        max_out = 5.0
+    elif fmt == "gif":
+        max_out = max(1.0, 30.0 - outro_dur)
+    elif fmt == "circle":
+        max_out = max(1.0, 59.5 - outro_dur)
+    else:
+        max_out = None
+
+    ss, raw_len = _compute_trim(duration, trim_start, trim_end, speed=speed, max_output_sec=max_out)
+    want_audio = fmt != "gif" and sound_mode != "mute" and (
+        (sound_mode == "replace" and replace_audio is not None) or has_audio
+    )
+    need_audio_track = fmt != "gif" and (want_audio or outro_spec is not None)
+
+    # First pass: render main edited video segment
+    main_out = work_dir / ("main_preview.mp4" if preview_only else "main_stage.mp4")
+    inputs: list[str] = []
+    if ss > 0:
+        inputs += ["-ss", f"{ss:.2f}"]
+    if raw_len is not None:
+        inputs += ["-t", f"{raw_len:.2f}"]
+    inputs += ["-i", str(source_path)]
+
+    extra_audio_idx: int | None = None
+    if fmt != "gif" and sound_mode == "replace" and replace_audio is not None:
+        inputs += ["-stream_loop", "-1", "-i", str(replace_audio)]
+        extra_audio_idx = 1
+
+    # Video filtergraph
+    fc_parts: list[str] = []
+    v_steps = build_video_transform_list(rotation, mirror, vfilter)
+    if abs(speed - 1.0) > 1e-4:
+        v_steps.append(f"setpts=PTS/{speed:.4f}")
+
+    if fmt == "circle":
+        if v_steps:
+            fc_parts.append(f"[0:v]{','.join(v_steps)}[v_tr]")
+            v_in = "v_tr"
+        else:
+            v_in = "0:v"
+        fc_parts.append(
+            build_circle_graph(
+                v_in,
+                "v_sq",
+                size=512,
+                fit_mode=circle_fit,
+                align=circle_align,
+                bg_mode=circle_bg,
+            )
+        )
+        fc_parts.append("[v_sq]fps=30,format=yuv420p[vout]")
+    elif fmt == "gif":
+        v_steps.append("scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:flags=lanczos")
+        v_steps.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        v_steps.append("fps=24,format=yuv420p")
+        fc_parts.append(f"[0:v]{','.join(v_steps)}[vout]")
+    else:  # video
+        v_steps.append("scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:flags=lanczos")
+        v_steps.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        if outro_spec is not None:
+            v_steps.append("fps=30")
+        v_steps.append("format=yuv420p")
+        fc_parts.append(f"[0:v]{','.join(v_steps)}[vout]")
+
+    # Audio filtergraph
+    map_args = ["-map", "[vout]"]
+    audio_codec_args: list[str] = []
+    if fmt == "gif":
+        audio_codec_args = ["-an"]
+    elif want_audio:
+        a_src = f"{extra_audio_idx}:a" if extra_audio_idx is not None else "0:a"
+        vol = VIDEO_SOUND_VOLUME.get(sound_mode, 1.0)
+        eff_speed = 1.0 if extra_audio_idx is not None else speed
+        eff_pitch = False if extra_audio_idx is not None else speed_pitch
+        af = build_audio_effects_chain(speed=eff_speed, speed_pitch=eff_pitch, bassboost=bassboost, volume=vol)
+        af.append("aresample=44100,aformat=channel_layouts=stereo")
+        fc_parts.append(f"[{a_src}]{','.join(af)}[aout]")
+        map_args += ["-map", "[aout]"]
+        audio_codec_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-shortest"]
+    elif need_audio_track:
+        # Outro has audio, main video is silent -> inject bounded silent audio stream
+        expected_dur = max(0.5, (raw_len if raw_len is not None else max(0.5, duration - ss)) / max(0.25, speed))
+        fc_parts.append(f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{expected_dur:.3f}[aout]")
+        map_args += ["-map", "[aout]"]
+        audio_codec_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-shortest"]
+    else:
+        audio_codec_args = ["-an"]
+
+    crf = "26" if preview_only else ("25" if fmt in ("circle", "gif") else "23")
+    cmd = [
+        "ffmpeg", "-y",
+        *inputs,
+        "-filter_complex", ";".join(fc_parts),
+        *map_args,
+        "-c:v", "libx264",
+        "-preset", "ultrafast" if preview_only else "veryfast",
+        "-crf", crf,
+        *audio_codec_args,
+        "-movflags", "+faststart",
+        str(main_out),
+    ]
+    await _run_ffmpeg(cmd, f"video->{fmt}")
+
+    final_path = main_out
+
+    # Second pass (if outro effect is selected): seamlessly scale & concatenate outro
+    if outro_spec is not None:
+        outro_path = await outros.resolve_path(outro_spec.slug)
+        main_probe = await probe_media(main_out)
+        outro_probe = await probe_media(outro_path)
+        tw = main_probe.width or 512
+        th = main_probe.height or 512
+        fps_target = 24 if fmt == "gif" else 30
+
+        merged_out = work_dir / f"final_{fmt}.mp4"
+        outro_v = (
+            f"[1:v]scale={tw}:{th}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1,fps={fps_target},format=yuv420p[ov]"
+        )
+        main_v = f"[0:v]setsar=1,fps={fps_target},format=yuv420p[mv]"
+
+        if fmt == "gif":
+            fc = f"{main_v};{outro_v};[mv][ov]concat=n=2:v=1:a=0[vcat]"
+            cat_cmd = [
+                "ffmpeg", "-y",
+                "-i", str(main_out),
+                "-i", str(outro_path),
+                "-filter_complex", fc,
+                "-map", "[vcat]",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                "-an", "-movflags", "+faststart",
+                str(merged_out),
+            ]
+        else:
+            if outro_probe.has_audio:
+                outro_a = "[1:a]aresample=44100,aformat=channel_layouts=stereo[oa]"
+            else:
+                outro_a = f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{max(0.5, outro_probe.duration):.2f}[oa]"
+            main_a = "[0:a]aresample=44100,aformat=channel_layouts=stereo[ma]"
+            fc = f"{main_v};{outro_v};{main_a};{outro_a};[mv][ma][ov][oa]concat=n=2:v=1:a=1[vcat][acat]"
+            cat_cmd = [
+                "ffmpeg", "-y",
+                "-i", str(main_out),
+                "-i", str(outro_path),
+                "-filter_complex", fc,
+                "-map", "[vcat]", "-map", "[acat]",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
+                "-movflags", "+faststart",
+                str(merged_out),
+            ]
+        await _run_ffmpeg(cat_cmd, f"concat-outro->{fmt}")
+        final_path = merged_out
+
+    # Extract thumbnail for Telegram player
+    pr = await probe_media(final_path)
+    thumb_raw = work_dir / "out_thumb_raw.jpg"
+    thumb_path: Path | None = None
+    try:
+        await _run_ffmpeg(
+            ["ffmpeg", "-y", "-ss", "0.1", "-i", str(final_path), "-frames:v", "1", "-q:v", "4", str(thumb_raw)],
+            "thumb",
+        )
+        if thumb_raw.exists():
+            thumb_path = make_telegram_thumbnail(thumb_raw, work_dir / "out_thumb.jpg")
+    except Exception:
+        thumb_path = None
+
+    return RenderResult(
+        path=final_path,
+        duration=max(1, int(round(pr.duration))),
+        width=pr.width,
+        height=pr.height,
+        thumbnail_path=thumb_path,
+    )
+
+
+def estimate_effective_duration(
+    duration: float,
+    state: dict[str, Any],
+    *,
+    is_audio: bool = False,
+) -> float:
+    ss = float(state.get("trim_start") or 0.0)
+    te = state.get("trim_end")
+    seg = (float(te) - ss) if (te is not None and float(te) > ss) else max(0.0, duration - ss)
+    speed = float(state.get("speed", 1.0))
+    if is_audio:
+        slw = str(state.get("slowed", "none"))
+        speed *= SLOWED_SPEED_MULT.get(slw, 1.0)
+    return seg / max(0.25, speed)

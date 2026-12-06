@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Secrets & local runtime config
+.env
+ecosystem.config.js
+
+# Data, databases, logs, local Bot API binary
+data/
+bin/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.*
+
+# Media & archives
+*.mp3
+*.mp4
+*.ogg
+*.wav
+*.flac
+*.m4a
+*.gif
+*.zip
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+*~

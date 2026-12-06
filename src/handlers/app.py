@@ -1,0 +1,328 @@
+"""
+Core BotApp coordinator: manages Editor Sessions, live preview generation with
+Telegram file_id caching, FFmpeg render execution, and per-session concurrency locks.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ..config import Config
+from ..db import Database, EditorSession, MediaRecord
+from ..media.outros import OutroManager
+from ..media.preview import generate_video_preview_image
+from ..media.processor import render_audio, render_video
+from ..rich import extract_first_photo_file_id
+from ..tg_api import BotAPI, UploadFile
+from ..ui.audio_editor import default_audio_state, render_audio_editor_view
+from ..ui.video_editor import (
+    default_video_state,
+    render_video_editor_view,
+    video_preview_signature,
+)
+
+log = logging.getLogger(__name__)
+
+
+class BotApp:
+    def __init__(self, config: Config, api: BotAPI, db: Database, outros: OutroManager) -> None:
+        self.config = config
+        self.api = api
+        self.db = db
+        self.outros = outros
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._rendering: set[str] = set()
+
+    def lock_for(self, key: str) -> asyncio.Lock:
+        lock = self._session_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[key] = lock
+        return lock
+
+    def is_rendering(self, sid: str) -> bool:
+        return sid in self._rendering
+
+    # ── Open Editor from MediaRecord ──────────────────────────────────────────
+
+    async def open_editor_for_record(
+        self,
+        *,
+        user_id: int,
+        chat_id: int,
+        rec: MediaRecord,
+        replace_message_id: int | None = None,
+    ) -> EditorSession:
+        await self.db.clear_user_pending_inputs(user_id)
+        is_video = rec.kind in ("video", "video_note")
+        editor_type = "video" if is_video else "audio"
+        state = default_video_state(rec.kind) if is_video else default_audio_state(rec)
+
+        sess = await self.db.create_session(
+            user_id=user_id,
+            chat_id=chat_id,
+            message_id=replace_message_id or 0,
+            file_id=rec.id,
+            editor_type=editor_type,
+            state=state,
+        )
+
+        if is_video:
+            await self.render_video_session(sess, rec, send_new=(replace_message_id is None))
+        else:
+            await self.render_audio_session(sess, rec, send_new=(replace_message_id is None))
+        return sess
+
+    # ── Video Editor Rendering (Send / Edit with Cached Preview) ──────────────
+
+    async def render_video_session(
+        self,
+        sess: EditorSession,
+        rec: MediaRecord,
+        *,
+        send_new: bool = False,
+    ) -> None:
+        files: dict[str, UploadFile] | None = None
+        photo_media: str | None = None
+        tmp_preview: Path | None = None
+        new_sig: str | None = None
+
+        if sess.view == "main":
+            sig = video_preview_signature(sess.state)
+            if sig is not None:
+                if sig == sess.preview_sig and sess.preview_file_id:
+                    photo_media = sess.preview_file_id
+                else:
+                    source = Path(rec.local_path)
+                    if source.exists():
+                        tmp_preview = self.config.tmp_dir / f"prev_{sess.sid}_{uuid.uuid4().hex[:6]}.jpg"
+                        try:
+                            await generate_video_preview_image(
+                                source,
+                                tmp_preview,
+                                duration=rec.duration,
+                                fmt=sess.state.get("format", "circle"),
+                                rotation=int(sess.state.get("rotation", 0)),
+                                mirror=bool(sess.state.get("mirror", False)),
+                                vfilter=str(sess.state.get("vfilter", "none")),
+                                circle_fit=str(sess.state.get("circle_fit", "crop")),
+                                circle_align=str(sess.state.get("circle_align", "center")),
+                                circle_bg=str(sess.state.get("circle_bg", "original")),
+                                trim_start=float(sess.state.get("trim_start") or 0.0),
+                            )
+                            photo_media = "attach://preview"
+                            files = {"preview": UploadFile(tmp_preview, "preview.jpg", "image/jpeg")}
+                            new_sig = sig
+                        except Exception as exc:
+                            log.warning("Failed to generate video preview for %s: %s", sess.sid, exc)
+
+        rm = render_video_editor_view(sess, rec, self.outros, photo_media=photo_media)
+
+        try:
+            if send_new or not sess.message_id:
+                msg = await self.api.send_rich_message(sess.chat_id, rm, files=files)
+                sess.message_id = int(msg["message_id"])
+            else:
+                msg = await self.api.edit_rich_message(sess.chat_id, sess.message_id, rm, files=files)
+        finally:
+            if tmp_preview and tmp_preview.exists():
+                tmp_preview.unlink(missing_ok=True)
+
+        if new_sig and msg:
+            fid = extract_first_photo_file_id(msg)
+            if fid:
+                sess.preview_file_id = fid
+                sess.preview_sig = new_sig
+
+        await self.db.save_session(sess)
+
+    # ── Audio Editor Rendering (Send / Edit with Cached Cover) ────────────────
+
+    async def render_audio_session(
+        self,
+        sess: EditorSession,
+        rec: MediaRecord,
+        *,
+        send_new: bool = False,
+    ) -> None:
+        files: dict[str, UploadFile] | None = None
+        cover_media: str | None = None
+        new_sig: str | None = None
+
+        need_cover = sess.view in ("main", "inp_cover")
+        cover_raw = sess.state.get("cover_path")
+        if need_cover and cover_raw and Path(cover_raw).exists():
+            if cover_raw == sess.preview_sig and sess.preview_file_id:
+                cover_media = sess.preview_file_id
+            else:
+                cover_media = "attach://cover"
+                files = {"cover": UploadFile(Path(cover_raw), "cover.jpg", "image/jpeg")}
+                new_sig = cover_raw
+
+        rm = render_audio_editor_view(sess, rec, cover_media=cover_media)
+
+        if send_new or not sess.message_id:
+            msg = await self.api.send_rich_message(sess.chat_id, rm, files=files)
+            sess.message_id = int(msg["message_id"])
+        else:
+            msg = await self.api.edit_rich_message(sess.chat_id, sess.message_id, rm, files=files)
+
+        if new_sig and msg:
+            fid = extract_first_photo_file_id(msg)
+            if fid:
+                sess.preview_file_id = fid
+                sess.preview_sig = new_sig
+
+        await self.db.save_session(sess)
+
+    # ── Export / Preview Execution ────────────────────────────────────────────
+
+    async def run_video_export(
+        self,
+        sess: EditorSession,
+        rec: MediaRecord,
+        *,
+        preview_only: bool = False,
+    ) -> None:
+        if sess.sid in self._rendering:
+            return
+        self._rendering.add(sess.sid)
+        fmt = sess.state.get("format", "circle")
+        action_map = {
+            "circle": "upload_video_note",
+            "video": "upload_video",
+            "gif": "upload_video",
+            "voice": "upload_voice",
+            "mp3": "upload_document",
+        }
+        status_labels = {
+            "circle": "кружок",
+            "video": "видео",
+            "gif": "GIF",
+            "voice": "голосовое",
+            "mp3": "MP3",
+        }
+        status_text = (
+            "⏳ Готовлю короткое превью (5 сек)..."
+            if preview_only
+            else f"⏳ Создаю {status_labels.get(fmt, 'файл')}..."
+        )
+        status_msg = await self.api.send_message(sess.chat_id, status_text, disable_notification=True)
+        work_dir = self.config.tmp_dir / f"job_{sess.sid}_{uuid.uuid4().hex[:6]}"
+        dismiss_kb = (
+            {"inline_keyboard": [[{"text": "🗑 Скрыть превью", "callback_data": "delmsg"}]]}
+            if preview_only
+            else None
+        )
+
+        try:
+            await self.api.send_chat_action(sess.chat_id, action_map.get(fmt, "upload_video"))
+            res = await render_video(
+                Path(rec.local_path),
+                work_dir,
+                duration=rec.duration,
+                has_audio=rec.has_audio,
+                state=sess.state,
+                outros=self.outros,
+                preview_only=preview_only,
+            )
+
+            await self.api.send_chat_action(sess.chat_id, action_map.get(fmt, "upload_video"))
+            if fmt == "circle":
+                await self.api.send_video_note(
+                    sess.chat_id,
+                    res.path,
+                    duration=res.duration,
+                    length=res.width or 512,
+                    thumbnail_path=res.thumbnail_path,
+                    reply_markup=dismiss_kb,
+                )
+            elif fmt == "video":
+                await self.api.send_video(
+                    sess.chat_id,
+                    res.path,
+                    duration=res.duration,
+                    width=res.width or None,
+                    height=res.height or None,
+                    has_spoiler=bool(sess.state.get("has_spoiler")) and not preview_only,
+                    caption="👁 Превью (5 сек)" if preview_only else None,
+                    thumbnail_path=res.thumbnail_path,
+                    reply_markup=dismiss_kb,
+                )
+            elif fmt == "gif":
+                await self.api.send_animation(
+                    sess.chat_id,
+                    res.path,
+                    duration=res.duration,
+                    width=res.width or None,
+                    height=res.height or None,
+                    caption="👁 Превью (5 сек)" if preview_only else None,
+                    thumbnail_path=res.thumbnail_path,
+                    reply_markup=dismiss_kb,
+                )
+            elif fmt == "voice":
+                await self.api.send_voice(sess.chat_id, res.path, duration=res.duration)
+            else:  # mp3
+                await self.api.send_audio(
+                    sess.chat_id,
+                    res.path,
+                    duration=res.duration,
+                    title=Path(rec.original_name).stem,
+                )
+        except Exception as exc:
+            log.exception("Video export failed (sid=%s, fmt=%s)", sess.sid, fmt)
+            await self.api.send_message(sess.chat_id, f"❌ Не удалось обработать видео: {exc}")
+        finally:
+            self._rendering.discard(sess.sid)
+            if status_msg and status_msg.get("message_id"):
+                await self.api.delete_message(sess.chat_id, int(status_msg["message_id"]))
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    async def run_audio_export(self, sess: EditorSession, rec: MediaRecord) -> None:
+        if sess.sid in self._rendering:
+            return
+        self._rendering.add(sess.sid)
+        fmt = sess.state.get("format", "audio")
+        status_text = "⏳ Готовлю голосовое..." if fmt == "voice" else "⏳ Обрабатываю трек..."
+        status_msg = await self.api.send_message(sess.chat_id, status_text, disable_notification=True)
+        work_dir = self.config.tmp_dir / f"job_{sess.sid}_{uuid.uuid4().hex[:6]}"
+
+        try:
+            action = "upload_voice" if fmt == "voice" else "upload_document"
+            await self.api.send_chat_action(sess.chat_id, action)
+            res = await render_audio(
+                Path(rec.local_path),
+                work_dir,
+                duration=rec.duration,
+                state=sess.state,
+            )
+            await self.api.send_chat_action(sess.chat_id, action)
+            if fmt == "voice":
+                await self.api.send_voice(sess.chat_id, res.path, duration=res.duration)
+            else:
+                artist = sess.state.get("artist")
+                title = sess.state.get("title") or Path(rec.original_name).stem
+                safe_name = f"{artist} - {title}" if artist else title
+                safe_name = "".join(c for c in safe_name if c not in '/\\:*?"<>|').strip()[:80] or "track"
+                final_named = res.path.with_name(f"{safe_name}.mp3")
+                res.path.rename(final_named)
+                await self.api.send_audio(
+                    sess.chat_id,
+                    final_named,
+                    duration=res.duration,
+                    performer=artist,
+                    title=title,
+                    thumbnail_path=res.thumbnail_path,
+                )
+        except Exception as exc:
+            log.exception("Audio export failed (sid=%s, fmt=%s)", sess.sid, fmt)
+            await self.api.send_message(sess.chat_id, f"❌ Не удалось обработать аудио: {exc}")
+        finally:
+            self._rendering.discard(sess.sid)
+            if status_msg and status_msg.get("message_id"):
+                await self.api.delete_message(sess.chat_id, int(status_msg["message_id"]))
+            shutil.rmtree(work_dir, ignore_errors=True)
