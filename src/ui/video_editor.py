@@ -27,8 +27,12 @@ from ..media.filters import (
     VIDEO_FILTERS,
     VIDEO_FILTER_MAP,
     VIDEO_SOUND_LABELS,
+    VIDEO_STRETCH_ASPECT_PRESETS,
+    VIDEO_STRETCH_MULT_PRESETS,
+    VIDEO_STRETCH_PRESET_KEYS,
     format_bassboost,
     format_speed_btn,
+    format_video_stretch,
 )
 from ..media.outros import OutroManager
 from ..media.probe import format_duration, format_size
@@ -65,6 +69,7 @@ def default_video_state(kind: str) -> dict[str, Any]:
         "circle_fit": "crop",
         "circle_align": "center",
         "circle_bg": "original",
+        "video_stretch": "none",
         "has_spoiler": False,
     }
 
@@ -84,6 +89,8 @@ def video_preview_signature(state: dict[str, Any]) -> str | None:
         key["cfit"] = state.get("circle_fit", "crop")
         key["cal"] = state.get("circle_align", "center")
         key["cbg"] = state.get("circle_bg", "original")
+    else:
+        key["vstr"] = str(state.get("video_stretch", "none"))
     return hashlib.md5(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -122,6 +129,8 @@ def render_video_editor_view(
         return _build_circle_align_submenu(sess)
     if view == "circle_bg":
         return _build_circle_bg_submenu(sess)
+    if view == "stretch":
+        return _build_stretch_submenu(sess)
     return _build_main_video_view(sess, rec, outros, photo_media=photo_media)
 
 
@@ -266,7 +275,10 @@ def _build_main_video_view(
         blocks.append(button_row([btn("✅ Создать: ⭕ Кружок", f"v:{sid}:go", style="success")]))
 
     elif fmt == "video":
+        vstr_lbl = format_video_stretch(st.get("video_stretch"))
         sp_lbl = "да" if st.get("has_spoiler") else "нет"
+        blocks.append(heading("Видео", size=5))
+        blocks.append(button_row([btn(f"↔️ Растяжение: {vstr_lbl}", f"v:{sid}:view:stretch")]))
         blocks.append(button_row([btn(f"🙈 Под спойлером: {sp_lbl}", f"v:{sid}:spoil")]))
         blocks.append(button_row([btn("👁 Превью", f"v:{sid}:prev")]))
         blocks.append(button_row([btn("✅ Создать: 🎬 Видео", f"v:{sid}:go", style="success")]))
@@ -279,6 +291,9 @@ def _build_main_video_view(
                     "Выберите другой интервал в «Обрезке»."
                 )
             )
+        vstr_lbl = format_video_stretch(st.get("video_stretch"))
+        blocks.append(heading("GIF", size=5))
+        blocks.append(button_row([btn(f"↔️ Растяжение: {vstr_lbl}", f"v:{sid}:view:stretch")]))
         blocks.append(button_row([btn("👁 Превью", f"v:{sid}:prev")]))
         blocks.append(button_row([btn("✅ Создать: 🎞 GIF", f"v:{sid}:go", style="success")]))
 
@@ -477,3 +492,67 @@ def _build_circle_bg_submenu(sess: EditorSession) -> dict[str, Any]:
             button_row([btn("⬅️ Назад", f"v:{sid}:back")]),
         ]
     )
+
+
+def _build_stretch_submenu(sess: EditorSession) -> dict[str, Any]:
+    sid = sess.sid
+    cur = str(sess.state.get("video_stretch", "none"))
+    blocks: list[dict[str, Any]] = [
+        heading("↔️ Растяжение видео", size=3),
+        paragraph(
+            [
+                "Выберите пресет или пришлите пропорции (например ",
+                code("16:9"),
+                ", ",
+                code("1:1"),
+                ", ",
+                code("2:1"),
+                ") или множитель (",
+                code("x2"),
+                ", ",
+                code("h1.5"),
+                ").",
+            ]
+        ),
+    ]
+    if cur != "none" and cur not in VIDEO_STRETCH_PRESET_KEYS:
+        blocks.append(kv_table([("Сейчас", format_video_stretch(cur))]))
+    blocks.append(
+        button_row([toggle_btn("Оригинал (выкл)", f"v:{sid}:vstr:none", active=(cur == "none"))])
+    )
+    blocks.append(heading("Пропорции (растянуть в формат)", size=5))
+    blocks.append(
+        button_row(
+            [
+                toggle_btn(lbl, f"v:{sid}:vstr:{key}", active=(cur == key))
+                for key, lbl, _, _ in VIDEO_STRETCH_ASPECT_PRESETS[:3]
+            ]
+        )
+    )
+    blocks.append(
+        button_row(
+            [
+                toggle_btn(lbl, f"v:{sid}:vstr:{key}", active=(cur == key))
+                for key, lbl, _, _ in VIDEO_STRETCH_ASPECT_PRESETS[3:]
+            ]
+        )
+    )
+    blocks.append(heading("↔️ Шире / ↕️ Выше", size=5))
+    blocks.append(
+        button_row(
+            [
+                toggle_btn(lbl, f"v:{sid}:vstr:{key}", active=(cur == key))
+                for key, lbl, _, _, _ in VIDEO_STRETCH_MULT_PRESETS[:3]
+            ]
+        )
+    )
+    blocks.append(
+        button_row(
+            [
+                toggle_btn(lbl, f"v:{sid}:vstr:{key}", active=(cur == key))
+                for key, lbl, _, _, _ in VIDEO_STRETCH_MULT_PRESETS[3:]
+            ]
+        )
+    )
+    blocks.append(button_row([btn("⬅️ Назад", f"v:{sid}:back")]))
+    return rich_message(blocks)

@@ -18,6 +18,7 @@ from .filters import (
     VIDEO_SOUND_VOLUME,
     build_audio_effects_chain,
     build_circle_graph,
+    build_video_scale_filters,
     build_video_transform_list,
 )
 from .outros import OutroManager
@@ -222,6 +223,7 @@ async def render_video(
     circle_fit = str(state.get("circle_fit", "crop"))
     circle_align = str(state.get("circle_align", "center"))
     circle_bg = str(state.get("circle_bg", "original"))
+    video_stretch = str(state.get("video_stretch", "none"))
     trim_start = state.get("trim_start")
     trim_end = state.get("trim_end")
 
@@ -310,13 +312,11 @@ async def render_video(
         )
         fc_parts.append("[v_sq]fps=30,format=yuv420p[vout]")
     elif fmt == "gif":
-        v_steps.append("scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:flags=lanczos")
-        v_steps.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        v_steps.extend(build_video_scale_filters(video_stretch, max_dim=720, ensure_even=True))
         v_steps.append("fps=24,format=yuv420p")
         fc_parts.append(f"[0:v]{','.join(v_steps)}[vout]")
     else:  # video
-        v_steps.append("scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:flags=lanczos")
-        v_steps.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        v_steps.extend(build_video_scale_filters(video_stretch, max_dim=1280, ensure_even=True))
         if outro_spec is not None:
             v_steps.append("fps=30")
         v_steps.append("format=yuv420p")

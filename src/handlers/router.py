@@ -25,6 +25,8 @@ from ..media.filters import (
     SLOWED_MAP,
     VIDEO_FILTER_MAP,
     VIDEO_SOUND_LABELS,
+    is_valid_video_stretch,
+    parse_video_stretch,
 )
 from ..media.probe import (
     extract_audio_tags_and_cover,
@@ -341,6 +343,19 @@ async def _handle_session_pending_input(
             await app.render_video_session(sess, rec)
         else:
             await app.render_audio_session(sess, rec)
+        return True
+
+    if pending == "stretch":
+        try:
+            stretch_val = parse_video_stretch(text)
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
+            return True
+        sess.state["video_stretch"] = stretch_val
+        sess.view = "main"
+        sess.pending_input = None
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        await app.render_video_session(sess, rec)
         return True
 
     if pending in ("artist", "title"):
@@ -664,6 +679,8 @@ async def _handle_video_callback(
                 sess.pending_input = "trim"
             elif target == "bassboost":
                 sess.pending_input = "bassboost"
+            elif target == "stretch":
+                sess.pending_input = "stretch"
             else:
                 sess.pending_input = None
 
@@ -731,6 +748,13 @@ async def _handle_video_callback(
             if parts[3] in CIRCLE_BG_LABELS:
                 sess.state["circle_bg"] = parts[3]
             sess.view = "main"
+
+        elif cmd == "vstr" and len(parts) >= 4:
+            val = ":".join(parts[3:])
+            if is_valid_video_stretch(val):
+                sess.state["video_stretch"] = val
+            sess.view = "main"
+            sess.pending_input = None
 
         await app.render_video_session(sess, rec)
 

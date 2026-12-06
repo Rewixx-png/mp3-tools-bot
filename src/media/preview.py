@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from .filters import build_circle_graph, build_video_transform_list
+from .filters import build_circle_graph, build_video_scale_filters, build_video_transform_list
 
 
 def apply_circle_mask(src_img: Path, dest_jpg: Path, size: int = 512) -> Path:
@@ -59,6 +59,7 @@ async def generate_video_preview_image(
     circle_fit: str = "crop",
     circle_align: str = "center",
     circle_bg: str = "original",
+    video_stretch: str = "none",
     trim_start: float = 0.0,
 ) -> Path:
     """
@@ -104,7 +105,7 @@ async def generate_video_preview_image(
         ]
     else:
         vf_list = list(transforms)
-        vf_list.append("scale='min(900,iw)':'min(900,ih)':force_original_aspect_ratio=decrease")
+        vf_list.extend(build_video_scale_filters(video_stretch, max_dim=900, ensure_even=False))
         cmd = [
             "ffmpeg", "-y",
             "-ss", f"{seek:.2f}",

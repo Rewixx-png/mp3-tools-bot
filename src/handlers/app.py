@@ -112,6 +112,7 @@ class BotApp:
                                 circle_fit=str(sess.state.get("circle_fit", "crop")),
                                 circle_align=str(sess.state.get("circle_align", "center")),
                                 circle_bg=str(sess.state.get("circle_bg", "original")),
+                                video_stretch=str(sess.state.get("video_stretch", "none")),
                                 trim_start=float(sess.state.get("trim_start") or 0.0),
                             )
                             photo_media = "attach://preview"

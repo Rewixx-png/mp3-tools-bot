@@ -3,6 +3,7 @@ Definitions and FFmpeg filtergraph builders for all video & audio presets.
 """
 from __future__ import annotations
 
+import re
 from typing import NamedTuple
 
 
@@ -164,6 +165,163 @@ VIDEO_SOUND_VOLUME = {
     "vol200": 2.0,
 }
 
+# ── Video / GIF Stretch Presets ───────────────────────────────────────────────
+
+VIDEO_STRETCH_ASPECT_PRESETS: list[tuple[str, str, str, float]] = [
+    ("1_1", "⬜ 1:1", "1:1", 1.0),
+    ("16_9", "📺 16:9", "16:9", 16.0 / 9.0),
+    ("9_16", "📱 9:16", "9:16", 9.0 / 16.0),
+    ("4_3", "🖥 4:3", "4:3", 4.0 / 3.0),
+    ("21_9", "🎬 21:9", "21:9", 21.0 / 9.0),
+]
+
+VIDEO_STRETCH_MULT_PRESETS: list[tuple[str, str, str, str, float]] = [
+    ("w15", "Шире ×1.5", "Шире ×1.5", "width", 1.5),
+    ("w20", "Шире ×2", "Шире ×2", "width", 2.0),
+    ("w30", "Шире ×3", "Шире ×3", "width", 3.0),
+    ("h15", "Выше ×1.5", "Выше ×1.5", "height", 1.5),
+    ("h20", "Выше ×2", "Выше ×2", "height", 2.0),
+    ("h30", "Выше ×3", "Выше ×3", "height", 3.0),
+]
+
+_STRETCH_ASPECT_MAP: dict[str, tuple[str, float]] = {
+    k: (short, ratio) for k, _, short, ratio in VIDEO_STRETCH_ASPECT_PRESETS
+}
+_STRETCH_MULT_MAP: dict[str, tuple[str, str, float]] = {
+    k: (short, axis, factor) for k, _, short, axis, factor in VIDEO_STRETCH_MULT_PRESETS
+}
+VIDEO_STRETCH_PRESET_KEYS: set[str] = {"none", *_STRETCH_ASPECT_MAP, *_STRETCH_MULT_MAP}
+
+
+def resolve_video_stretch(value: str | None) -> tuple[str, float] | None:
+    """
+    Resolve stored `video_stretch` state into:
+      - None (original aspect ratio)
+      - ("aspect", target_w_over_h)
+      - ("width", width_multiplier >= 1.0)
+      - ("height", height_multiplier >= 1.0)
+    """
+    if not value or value == "none":
+        return None
+    if value in _STRETCH_ASPECT_MAP:
+        return ("aspect", _STRETCH_ASPECT_MAP[value][1])
+    if value in _STRETCH_MULT_MAP:
+        _, axis, factor = _STRETCH_MULT_MAP[value]
+        return (axis, factor)
+    if value.startswith("ar:"):
+        parts = value.split(":")
+        if len(parts) == 3:
+            try:
+                w, h = float(parts[1]), float(parts[2])
+                if w > 0 and h > 0 and 0.2 <= (w / h) <= 5.0:
+                    return ("aspect", w / h)
+            except ValueError:
+                return None
+    if value.startswith("wx:"):
+        try:
+            k = float(value[3:])
+            if abs(k - 1.0) < 1e-4:
+                return None
+            if 1.0 < k <= 4.0:
+                return ("width", k)
+            if 0.25 <= k < 1.0:
+                return ("height", 1.0 / k)
+        except ValueError:
+            return None
+    if value.startswith("hx:"):
+        try:
+            k = float(value[3:])
+            if abs(k - 1.0) < 1e-4:
+                return None
+            if 1.0 < k <= 4.0:
+                return ("height", k)
+            if 0.25 <= k < 1.0:
+                return ("width", 1.0 / k)
+        except ValueError:
+            return None
+    return None
+
+
+def is_valid_video_stretch(value: str | None) -> bool:
+    return value == "none" or resolve_video_stretch(value) is not None
+
+
+def format_video_stretch(value: str | None) -> str:
+    if not value or value == "none":
+        return "выкл"
+    if value in _STRETCH_ASPECT_MAP:
+        return _STRETCH_ASPECT_MAP[value][0]
+    if value in _STRETCH_MULT_MAP:
+        return _STRETCH_MULT_MAP[value][0]
+    if value.startswith("ar:"):
+        parts = value.split(":")
+        if len(parts) == 3:
+            return f"{parts[1]}:{parts[2]}"
+    if value.startswith("wx:"):
+        try:
+            k = float(value[3:])
+            if k < 1.0:
+                return f"Уже ×{k:g}"
+            return f"Шире ×{k:g}"
+        except ValueError:
+            pass
+    if value.startswith("hx:"):
+        try:
+            k = float(value[3:])
+            if k < 1.0:
+                return f"Ниже ×{k:g}"
+            return f"Выше ×{k:g}"
+        except ValueError:
+            pass
+    return "выкл"
+
+
+def parse_video_stretch(text: str) -> str:
+    """
+    Parse user-supplied stretch spec into canonical stored state value:
+      - "выкл" / "нет" / "оригинал" / "none" / "1" / "x1" -> "none"
+      - "16:9", "1:1", "2:1", "9/16", "2.35:1" -> preset key or "ar:<w>:<h>"
+      - "x2", "2x", "×1.5", "2.5", "w2", "h1.5" -> preset key or "wx:<k>" / "hx:<k>"
+    """
+    raw = text.strip().lower().replace(",", ".")
+    if raw in ("none", "off", "0", "1", "x1", "1x", "×1", "х1", "выкл", "нет", "оригинал", "сброс"):
+        return "none"
+
+    m_ar = re.fullmatch(r"(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)", raw)
+    if m_ar:
+        w = float(m_ar.group(1))
+        h = float(m_ar.group(2))
+        if w <= 0 or h <= 0 or not (0.2 <= (w / h) <= 5.0):
+            raise ValueError("Пропорции должны быть от 1:5 до 5:1 (например: 16:9, 1:1, 2:1).")
+        ratio = w / h
+        for key, _, _, pr in VIDEO_STRETCH_ASPECT_PRESETS:
+            if abs(ratio - pr) < 1e-4:
+                return key
+        return f"ar:{w:g}:{h:g}"
+
+    m_mult = re.fullmatch(r"([whx×х])?\s*(\d+(?:\.\d+)?)\s*([x×х])?", raw)
+    if m_mult:
+        prefix, num_s, suffix = m_mult.group(1), m_mult.group(2), m_mult.group(3)
+        if prefix in ("w", "h") and suffix:
+            pass
+        k = float(num_s)
+        if not (0.25 <= k <= 4.0):
+            raise ValueError("Множитель должен быть от 0.25 до 4 (например: x1.5, x2, x3).")
+        if abs(k - 1.0) < 1e-4:
+            return "none"
+        axis = "height" if prefix == "h" else "width"
+        if k < 1.0:
+            axis = "width" if axis == "height" else "height"
+            eff = 1.0 / k
+        else:
+            eff = k
+        for key, _, _, p_axis, p_factor in VIDEO_STRETCH_MULT_PRESETS:
+            if p_axis == axis and abs(eff - p_factor) < 1e-4:
+                return key
+        return f"hx:{eff:g}" if axis == "height" else f"wx:{eff:g}"
+
+    raise ValueError("Не понял формат. Пришлите пропорции (например 16:9, 1:1, 2:1) или множитель (например x2, h1.5).")
+
 
 # ── Filtergraph Builders ──────────────────────────────────────────────────────
 
@@ -263,6 +421,49 @@ def build_circle_graph(
         f"[{in_label}]crop=min(iw\\,ih):min(iw\\,ih):{cx}:{cy},"
         f"scale={size}:{size}:flags=lanczos,setsar=1[{out_label}]"
     )
+
+
+def build_video_scale_filters(
+    stretch: str | None,
+    *,
+    max_dim: int = 1280,
+    ensure_even: bool = True,
+) -> list[str]:
+    """
+    Build FFmpeg video scale filter(s) for rectangular video/GIF/preview output.
+    When `stretch` is active, stretches the frame to the requested aspect ratio or
+    width/height multiplier (without cropping or padding), keeps dimensions <= `max_dim`,
+    rounds to even pixels for H.264, and normalizes SAR to 1:1.
+    """
+    spec = resolve_video_stretch(stretch)
+    if spec is None:
+        filters = [f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease:flags=lanczos"]
+        if ensure_even:
+            filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        return filters
+
+    mode, val = spec
+    if mode == "aspect":
+        r = val
+        if r >= 1.0:
+            w_expr = f"max(16,trunc(min({max_dim},max(iw*sar,ih*{r:.6f}))/2)*2)"
+            h_expr = f"max(16,trunc(min({max_dim},max(iw*sar,ih*{r:.6f}))/{r:.6f}/2)*2)"
+        else:
+            inv_r = 1.0 / r
+            w_expr = f"max(16,trunc(min({max_dim},max(ih,iw*sar*{inv_r:.6f}))*{r:.6f}/2)*2)"
+            h_expr = f"max(16,trunc(min({max_dim},max(ih,iw*sar*{inv_r:.6f}))/2)*2)"
+    elif mode == "width":
+        k = val
+        s_expr = f"min(1,min({max_dim}/(iw*sar*{k:.6f}),{max_dim}/ih))"
+        w_expr = f"max(16,trunc(iw*sar*{k:.6f}*{s_expr}/2)*2)"
+        h_expr = f"max(16,trunc(ih*{s_expr}/2)*2)"
+    else:  # height
+        k = val
+        s_expr = f"min(1,min({max_dim}/(iw*sar),{max_dim}/(ih*{k:.6f})))"
+        w_expr = f"max(16,trunc(iw*sar*{s_expr}/2)*2)"
+        h_expr = f"max(16,trunc(ih*{k:.6f}*{s_expr}/2)*2)"
+
+    return [f"scale='{w_expr}':'{h_expr}':flags=lanczos", "setsar=1"]
 
 
 def _atempo_chain(speed: float) -> list[str]:

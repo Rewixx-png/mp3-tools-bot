@@ -22,7 +22,7 @@ from src.config import Config
 from src.db import Database, EditorSession, MediaRecord, UserSettings
 from src.handlers.app import BotApp
 from src.handlers.router import handle_update
-from src.media.filters import VIDEO_FILTERS
+from src.media.filters import VIDEO_FILTERS, format_video_stretch, parse_video_stretch
 from src.media.outros import BUILTIN_OUTROS, OutroManager
 from src.media.preview import generate_video_preview_image
 from src.media.probe import extract_audio_tags_and_cover, parse_time_interval, probe_media
@@ -131,9 +131,12 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             f"video_main_{fmt}",
         )
 
-    for view in ("trim", "speed", "filter", "outro:0", "outro:1", "sound", "sound_wait", "bassboost", "circle_align", "circle_bg"):
+    for view in ("trim", "speed", "filter", "outro:0", "outro:1", "sound", "sound_wait", "bassboost", "circle_align", "circle_bg", "stretch"):
         sess.view = view
         validate_rich_message(render_video_editor_view(sess, dummy_rec, outros), f"video_{view}")
+    sess.state["video_stretch"] = "ar:2:1"
+    sess.view = "stretch"
+    validate_rich_message(render_video_editor_view(sess, dummy_rec, outros), "video_stretch_custom")
 
     for fmt in ("audio", "voice"):
         ast = default_audio_state(dummy_rec)
@@ -162,6 +165,23 @@ async def test_ui_schemas(outros: OutroManager) -> None:
     for bad in ("abc", "0:30-0:10", "5-5.1"):
         try:
             parse_time_interval(bad, 60.0)
+            raise AssertionError(f"Should have failed: {bad}")
+        except ValueError:
+            pass
+    # Video stretch parser checks
+    assert parse_video_stretch("1:1") == "1_1"
+    assert parse_video_stretch("16:9") == "16_9"
+    assert parse_video_stretch("9/16") == "9_16"
+    assert parse_video_stretch("2:1") == "ar:2:1"
+    assert parse_video_stretch("x2") == "w20"
+    assert parse_video_stretch("х1,5") == "w15"
+    assert parse_video_stretch("x2.5") == "wx:2.5"
+    assert parse_video_stretch("h2") == "h20"
+    assert parse_video_stretch("выкл") == "none"
+    assert format_video_stretch("ar:2:1") == "2:1"
+    for bad in ("abc", "10:1", "x9", "0:1"):
+        try:
+            parse_video_stretch(bad)
             raise AssertionError(f"Should have failed: {bad}")
         except ValueError:
             pass
@@ -248,6 +268,65 @@ async def test_media_pipelines(tmp: Path, outros: OutroManager) -> None:
     cpr = await probe_media(res_circle.path)
     assert cpr.width == 512 and cpr.height == 512 and cpr.has_audio and cpr.duration > 3.0
     assert res_circle.thumbnail_path and res_circle.thumbnail_path.exists()
+
+    # Test video stretch previews & renders on 360x640 vertical sample
+    for stretch_val, exp_w, exp_h in (
+        ("1_1", 640, 640),
+        ("16_9", 900, 506),
+        ("w20", 720, 640),
+        ("h20", 252, 900),
+        ("ar:2:1", 900, 450),
+    ):
+        out_jpg = tmp / f"prev_stretch_{stretch_val.replace(':', '_')}.jpg"
+        await generate_video_preview_image(
+            vid_path, out_jpg, duration=vpr.duration, fmt="video",
+            video_stretch=stretch_val,
+        )
+        im = Image.open(out_jpg)
+        assert abs(im.width - exp_w) <= 2 and abs(im.height - exp_h) <= 2, (
+            f"Stretch preview {stretch_val}: expected ~{exp_w}x{exp_h}, got {im.size}"
+        )
+
+    # Render stretched video (1:1 square, 16:9 widescreen + outro, w20 wide, h20 tall) & stretched GIF
+    st_v_sq = default_video_state("video")
+    st_v_sq.update({"format": "video", "video_stretch": "1_1"})
+    res_v_sq = await render_video(
+        vid_path, tmp / "out_video_sq", duration=vpr.duration, has_audio=True, state=st_v_sq, outros=outros
+    )
+    sq_pr = await probe_media(res_v_sq.path)
+    assert sq_pr.width == 640 and sq_pr.height == 640, f"Expected 640x640, got {sq_pr.width}x{sq_pr.height}"
+
+    st_v_wide = default_video_state("video")
+    st_v_wide.update({"format": "video", "video_stretch": "16_9", "outro": "okak"})
+    res_v_wide = await render_video(
+        vid_path, tmp / "out_video_wide", duration=vpr.duration, has_audio=True, state=st_v_wide, outros=outros
+    )
+    wide_pr = await probe_media(res_v_wide.path)
+    assert abs(wide_pr.width - 1138) <= 2 and wide_pr.height == 640, f"Expected ~1138x640, got {wide_pr.width}x{wide_pr.height}"
+
+    st_v_w2 = default_video_state("video")
+    st_v_w2.update({"format": "video", "video_stretch": "w20"})
+    res_v_w2 = await render_video(
+        vid_path, tmp / "out_video_w2", duration=vpr.duration, has_audio=True, state=st_v_w2, outros=outros
+    )
+    w2_pr = await probe_media(res_v_w2.path)
+    assert w2_pr.width == 720 and w2_pr.height == 640, f"Expected 720x640, got {w2_pr.width}x{w2_pr.height}"
+
+    st_v_h2 = default_video_state("video")
+    st_v_h2.update({"format": "video", "video_stretch": "h20"})
+    res_v_h2 = await render_video(
+        vid_path, tmp / "out_video_h2", duration=vpr.duration, has_audio=True, state=st_v_h2, outros=outros
+    )
+    h2_pr = await probe_media(res_v_h2.path)
+    assert h2_pr.width == 360 and h2_pr.height == 1280, f"Expected 360x1280, got {h2_pr.width}x{h2_pr.height}"
+
+    st_gif_st = default_video_state("video")
+    st_gif_st.update({"format": "gif", "video_stretch": "1_1"})
+    res_gif_st = await render_video(
+        vid_path, tmp / "out_gif_sq", duration=vpr.duration, has_audio=True, state=st_gif_st, outros=outros
+    )
+    gsq_pr = await probe_media(res_gif_st.path)
+    assert gsq_pr.width == 640 and gsq_pr.height == 640 and not gsq_pr.has_audio
 
     # Render video -> video with outro + noir filter
     st_vid = default_video_state("video")
@@ -434,8 +513,19 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         sess = await db.get_session(sid)
         assert sess and sess.state["bassboost"] == 450 and sess.view == "main"
 
+        # Open stretch, pick preset 16_9, then enter custom ratio 2:1
+        await handle_update(app, {"update_id": 10, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:view:stretch", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 11, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:vstr:16_9", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        sess = await db.get_session(sid)
+        assert sess and sess.state["video_stretch"] == "16_9" and sess.view == "main"
+        sig_16_9 = sess.preview_sig
+        await handle_update(app, {"update_id": 12, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:view:stretch", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 13, "message": {"message_id": 6, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "2:1"}})
+        sess = await db.get_session(sid)
+        assert sess and sess.state["video_stretch"] == "ar:2:1" and sess.view == "main" and sess.preview_sig != sig_16_9
+
         # Close editor
-        await handle_update(app, {"update_id": 10, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:close", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 14, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:close", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
         assert await db.get_session(sid) is None
     finally:
         await db.close()
