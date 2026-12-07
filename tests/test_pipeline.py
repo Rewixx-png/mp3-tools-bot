@@ -527,6 +527,38 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         # Close editor
         await handle_update(app, {"update_id": 14, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:close", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
         assert await db.get_session(sid) is None
+
+        # 3. Forwarded Bot API 10.5 Rich Message containing an embedded video block (e.g. forwarded from TikTokHataniBot)
+        await handle_update(app, {
+            "update_id": 15,
+            "message": {
+                "message_id": 7,
+                "chat": {"id": 42, "type": "private"},
+                "from": {"id": 42},
+                "forward_origin": {"type": "user", "date": 1700000000},
+                "rich_message": {
+                    "blocks": [
+                        {
+                            "type": "video",
+                            "video": {
+                                "file_id": "tg_rich_v1",
+                                "file_size": 120_000,
+                                "width": 360,
+                                "height": 640,
+                                "duration": 3,
+                                "file_name": "tiktok_rich.mp4",
+                            },
+                        },
+                        {"type": "paragraph", "text": "Forwarded rich video"},
+                    ]
+                },
+            },
+        })
+        recs, total = await db.list_user_files(42)
+        assert total == 2 and recs[0].original_name == "tiktok_rich.mp4" and recs[0].kind == "video"
+        async with db.conn.execute("SELECT sid FROM editor_sessions WHERE user_id = 42") as cur:
+            row2 = await cur.fetchone()
+        assert row2 is not None, "Expected editor session created for forwarded Rich Message video"
     finally:
         await db.close()
     print("  ✓ SQLite DB & full router interaction flow passed!")

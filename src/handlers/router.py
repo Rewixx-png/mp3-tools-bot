@@ -54,9 +54,39 @@ AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".oga", ".opus", 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp"}
 
 
+def _iter_rich_blocks(blocks: Any):
+    """Depth-first walk of incoming Bot API 10.5 RichMessage blocks (including nested containers)."""
+    if not isinstance(blocks, list):
+        return
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        yield block
+        nested = block.get("blocks")
+        if isinstance(nested, list):
+            yield from _iter_rich_blocks(nested)
+        items = block.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("blocks"), list):
+                    yield from _iter_rich_blocks(item["blocks"])
+
+
+def _classify_document(doc: dict[str, Any]) -> tuple[str, dict[str, Any], str] | None:
+    mime = (doc.get("mime_type") or "").lower()
+    fname = doc.get("file_name") or ""
+    ext = Path(fname).suffix.lower()
+    if mime.startswith(AUDIO_MIME_PREFIXES) or ext in AUDIO_EXTS:
+        return "audio", doc, ext or ".mp3"
+    if mime.startswith(VIDEO_MIME_PREFIXES) or ext in VIDEO_EXTS:
+        return "video", doc, ext or ".mp4"
+    return None
+
+
 def _detect_media_payload(msg: dict[str, Any]) -> tuple[str, dict[str, Any], str] | None:
     """
-    Return `(kind, tg_obj, default_ext)` if message contains editable media:
+    Return `(kind, tg_obj, default_ext)` if message contains editable media
+    (either standard top-level fields or embedded inside Bot API 10.5 `rich_message.blocks`):
       - kind in {"audio", "voice", "video", "video_note"}
     """
     if "audio" in msg:
@@ -76,14 +106,55 @@ def _detect_media_payload(msg: dict[str, Any]) -> tuple[str, dict[str, Any], str
         ext = Path(obj.get("file_name") or "anim.mp4").suffix or ".mp4"
         return "video", obj, ext.lower()
     if "document" in msg:
-        doc = msg["document"]
-        mime = (doc.get("mime_type") or "").lower()
-        fname = doc.get("file_name") or ""
-        ext = Path(fname).suffix.lower()
-        if mime.startswith(AUDIO_MIME_PREFIXES) or ext in AUDIO_EXTS:
-            return "audio", doc, ext or ".mp3"
-        if mime.startswith(VIDEO_MIME_PREFIXES) or ext in VIDEO_EXTS:
-            return "video", doc, ext or ".mp4"
+        return _classify_document(msg["document"])
+
+    rm = msg.get("rich_message")
+    if isinstance(rm, dict):
+        for block in _iter_rich_blocks(rm.get("blocks")):
+            btype = block.get("type")
+            if btype == "audio" and isinstance(block.get("audio"), dict):
+                obj = block["audio"]
+                ext = Path(obj.get("file_name") or "audio.mp3").suffix or ".mp3"
+                return "audio", obj, ext.lower()
+            if btype == "voice_note" and isinstance(block.get("voice_note"), dict):
+                return "voice", block["voice_note"], ".ogg"
+            if btype == "video_note" and isinstance(block.get("video_note"), dict):
+                return "video_note", block["video_note"], ".mp4"
+            if btype == "video" and isinstance(block.get("video"), dict):
+                obj = block["video"]
+                ext = Path(obj.get("file_name") or "video.mp4").suffix or ".mp4"
+                return "video", obj, ext.lower()
+            if btype == "animation" and isinstance(block.get("animation"), dict):
+                obj = block["animation"]
+                ext = Path(obj.get("file_name") or "anim.mp4").suffix or ".mp4"
+                return "video", obj, ext.lower()
+            if btype == "document" and isinstance(block.get("document"), dict):
+                found = _classify_document(block["document"])
+                if found:
+                    return found
+    return None
+
+
+def _extract_photo_file_id(msg: dict[str, Any]) -> str | None:
+    """Extract photo/image file_id from standard message fields or embedded `rich_message.blocks`."""
+    photos = msg.get("photo")
+    if isinstance(photos, list) and photos:
+        return photos[-1].get("file_id")
+    doc = msg.get("document")
+    if isinstance(doc, dict) and (doc.get("mime_type") or "").startswith("image/"):
+        return doc.get("file_id")
+    rm = msg.get("rich_message")
+    if isinstance(rm, dict):
+        for block in _iter_rich_blocks(rm.get("blocks")):
+            btype = block.get("type")
+            if btype == "photo" and isinstance(block.get("photo"), list) and block["photo"]:
+                fid = block["photo"][-1].get("file_id")
+                if fid:
+                    return fid
+            if btype == "document" and isinstance(block.get("document"), dict):
+                bdoc = block["document"]
+                if (bdoc.get("mime_type") or "").startswith("image/") and bdoc.get("file_id"):
+                    return bdoc["file_id"]
     return None
 
 
@@ -195,13 +266,7 @@ async def _handle_menu_pending_input(
         return True
 
     if action == "set_cov":
-        photos = msg.get("photo")
-        doc = msg.get("document")
-        file_id = None
-        if isinstance(photos, list) and photos:
-            file_id = photos[-1]["file_id"]
-        elif isinstance(doc, dict) and (doc.get("mime_type") or "").startswith("image/"):
-            file_id = doc["file_id"]
+        file_id = _extract_photo_file_id(msg)
         if not file_id:
             await app.api.send_message(chat_id, "Пришлите картинку (фото) или нажмите «⬅️ Назад».")
             return True
@@ -273,13 +338,7 @@ async def _handle_session_pending_input(
 
     # Waiting for cover photo in Audio Editor
     if pending == "cover":
-        photos = msg.get("photo")
-        doc = msg.get("document")
-        file_id = None
-        if isinstance(photos, list) and photos:
-            file_id = photos[-1]["file_id"]
-        elif isinstance(doc, dict) and (doc.get("mime_type") or "").startswith("image/"):
-            file_id = doc["file_id"]
+        file_id = _extract_photo_file_id(msg)
         if file_id:
             raw_dl = app.config.tmp_dir / f"cov_{sess.sid}_{uuid.uuid4().hex[:6]}"
             dest_jpg = app.config.files_dir / str(sess.user_id) / f"cover_{sess.sid}_{uuid.uuid4().hex[:6]}.jpg"
