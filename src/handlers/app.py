@@ -15,10 +15,16 @@ from ..config import Config
 from ..db import Database, EditorSession, MediaRecord
 from ..media.outros import OutroManager
 from ..media.preview import generate_video_preview_image
-from ..media.processor import render_audio, render_video
+from ..media.probe import format_duration
+from ..media.processor import RenderProgress, render_audio, render_video
 from ..rich import extract_first_photo_file_id
 from ..tg_api import BotAPI, UploadFile
 from ..ui.audio_editor import default_audio_state, render_audio_editor_view
+from ..ui.progress import (
+    LiveProgressReporter,
+    summarize_audio_effects,
+    summarize_video_effects,
+)
 from ..ui.video_editor import (
     default_video_state,
     render_video_editor_view,
@@ -200,19 +206,24 @@ class BotApp:
             "voice": "upload_voice",
             "mp3": "upload_document",
         }
-        status_labels = {
-            "circle": "кружок",
-            "video": "видео",
-            "gif": "GIF",
-            "voice": "голосовое",
-            "mp3": "MP3",
+        title_labels = {
+            "circle": "⭕ Кружок",
+            "video": "🎬 Видео",
+            "gif": "🎞 GIF",
+            "voice": "🎤 Голосовое",
+            "mp3": "🎵 MP3",
         }
-        status_text = (
-            "⏳ Готовлю короткое превью (5 сек)..."
-            if preview_only
-            else f"⏳ Создаю {status_labels.get(fmt, 'файл')}..."
+        title = "👁 Превью (5 сек)" if preview_only else f"Создание: {title_labels.get(fmt, 'файл')}"
+        effects = summarize_video_effects(sess.state, self.outros)
+        reporter = LiveProgressReporter(
+            self.api,
+            sess.chat_id,
+            title,
+            chat_action=action_map.get(fmt, "upload_video"),
+            effects_summary=effects,
         )
-        status_msg = await self.api.send_message(sess.chat_id, status_text, disable_notification=True)
+        await reporter.start("🔧 Подготовка FFmpeg", percent=1.0)
+
         work_dir = self.config.tmp_dir / f"job_{sess.sid}_{uuid.uuid4().hex[:6]}"
         dismiss_kb = (
             {"inline_keyboard": [[{"text": "🗑 Скрыть превью", "callback_data": "delmsg"}]]}
@@ -220,8 +231,20 @@ class BotApp:
             else None
         )
 
+        async def _on_render_progress(ev: RenderProgress) -> None:
+            await reporter.update(
+                stage=ev.stage,
+                percent=ev.percent,
+                current_sec=ev.current_sec,
+                total_sec=ev.total_sec,
+                speed_x=ev.speed_x,
+                fps=ev.fps,
+                size_bytes=ev.size_bytes,
+                eta_sec=ev.eta_sec,
+                force=ev.force,
+            )
+
         try:
-            await self.api.send_chat_action(sess.chat_id, action_map.get(fmt, "upload_video"))
             res = await render_video(
                 Path(rec.local_path),
                 work_dir,
@@ -230,8 +253,22 @@ class BotApp:
                 state=sess.state,
                 outros=self.outros,
                 preview_only=preview_only,
+                on_progress=_on_render_progress,
             )
 
+            out_size = res.path.stat().st_size if res.path.exists() else None
+            res_info = (
+                f"{res.width} × {res.height} · {format_duration(res.duration)}"
+                if res.width and res.height
+                else format_duration(res.duration)
+            )
+            await reporter.update(
+                stage="📤 Отправка в Telegram",
+                percent=98.0,
+                size_bytes=out_size,
+                resolution=res_info,
+                force=True,
+            )
             await self.api.send_chat_action(sess.chat_id, action_map.get(fmt, "upload_video"))
             if fmt == "circle":
                 await self.api.send_video_note(
@@ -279,8 +316,7 @@ class BotApp:
             await self.api.send_message(sess.chat_id, f"❌ Не удалось обработать видео: {exc}")
         finally:
             self._rendering.discard(sess.sid)
-            if status_msg and status_msg.get("message_id"):
-                await self.api.delete_message(sess.chat_id, int(status_msg["message_id"]))
+            await reporter.close()
             shutil.rmtree(work_dir, ignore_errors=True)
 
     async def run_audio_export(self, sess: EditorSession, rec: MediaRecord) -> None:
@@ -288,18 +324,47 @@ class BotApp:
             return
         self._rendering.add(sess.sid)
         fmt = sess.state.get("format", "audio")
-        status_text = "⏳ Готовлю голосовое..." if fmt == "voice" else "⏳ Обрабатываю трек..."
-        status_msg = await self.api.send_message(sess.chat_id, status_text, disable_notification=True)
+        action = "upload_voice" if fmt == "voice" else "upload_document"
+        title = "Создание: 🎤 Голосовое" if fmt == "voice" else "Создание: 🎵 MP3"
+        effects = summarize_audio_effects(sess.state)
+        reporter = LiveProgressReporter(
+            self.api,
+            sess.chat_id,
+            title,
+            chat_action=action,
+            effects_summary=effects,
+        )
+        await reporter.start("🔧 Подготовка FFmpeg", percent=1.0)
         work_dir = self.config.tmp_dir / f"job_{sess.sid}_{uuid.uuid4().hex[:6]}"
 
+        async def _on_render_progress(ev: RenderProgress) -> None:
+            await reporter.update(
+                stage=ev.stage,
+                percent=ev.percent,
+                current_sec=ev.current_sec,
+                total_sec=ev.total_sec,
+                speed_x=ev.speed_x,
+                fps=ev.fps,
+                size_bytes=ev.size_bytes,
+                eta_sec=ev.eta_sec,
+                force=ev.force,
+            )
+
         try:
-            action = "upload_voice" if fmt == "voice" else "upload_document"
-            await self.api.send_chat_action(sess.chat_id, action)
             res = await render_audio(
                 Path(rec.local_path),
                 work_dir,
                 duration=rec.duration,
                 state=sess.state,
+                on_progress=_on_render_progress,
+            )
+            out_size = res.path.stat().st_size if res.path.exists() else None
+            await reporter.update(
+                stage="📤 Отправка в Telegram",
+                percent=98.0,
+                size_bytes=out_size,
+                resolution=format_duration(res.duration),
+                force=True,
             )
             await self.api.send_chat_action(sess.chat_id, action)
             if fmt == "voice":
@@ -324,6 +389,5 @@ class BotApp:
             await self.api.send_message(sess.chat_id, f"❌ Не удалось обработать аудио: {exc}")
         finally:
             self._rendering.discard(sess.sid)
-            if status_msg and status_msg.get("message_id"):
-                await self.api.delete_message(sess.chat_id, int(status_msg["message_id"]))
+            await reporter.close()
             shutil.rmtree(work_dir, ignore_errors=True)

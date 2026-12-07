@@ -8,6 +8,7 @@ long-polling (`getUpdates`), and file downloads.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import json
 import logging
 import shutil
@@ -414,24 +415,39 @@ class BotAPI:
     async def get_file(self, file_id: str) -> dict[str, Any]:
         return await self.call("getFile", {"file_id": file_id})
 
-    async def download_file(self, file_id: str, dest_path: Path) -> Path:
+    async def download_file(
+        self,
+        file_id: str,
+        dest_path: Path,
+        *,
+        on_progress: Callable[[int, int | None], Awaitable[None]] | None = None,
+    ) -> Path:
         info = await self.get_file(file_id)
         remote_path = info.get("file_path")
         if not remote_path:
             raise RuntimeError("Telegram getFile returned no file_path")
+        expected_total = int(info.get("file_size") or 0) or None
 
         # Support Local Bot API Server where file_path is an absolute local path
         local_candidate = Path(remote_path)
         if local_candidate.is_absolute() and local_candidate.exists():
             dest_path.parent.mkdir(parents=True, exist_ok=True)
+            total_sz = local_candidate.stat().st_size
             await asyncio.to_thread(shutil.copy2, local_candidate, dest_path)
+            if on_progress:
+                await on_progress(total_sz, total_sz)
             return dest_path
 
         url = f"{self.file_base_url}/{remote_path.lstrip('/')}"
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=300.0)) as resp:
             resp.raise_for_status()
+            total_sz = int(resp.headers.get("Content-Length") or 0) or expected_total
+            downloaded = 0
             with open(dest_path, "wb") as out:
                 async for chunk in resp.content.iter_chunked(65536):
                     out.write(chunk)
+                    downloaded += len(chunk)
+                    if on_progress:
+                        await on_progress(downloaded, total_sz)
         return dest_path

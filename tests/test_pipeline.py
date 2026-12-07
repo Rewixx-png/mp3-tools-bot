@@ -35,8 +35,9 @@ from src.media.filters import (
 from src.media.outros import BUILTIN_OUTROS, OutroManager
 from src.media.preview import generate_video_preview_image
 from src.media.probe import extract_audio_tags_and_cover, parse_time_interval, probe_media
-from src.media.processor import render_audio, render_video
+from src.media.processor import RenderProgress, render_audio, render_video
 from src.ui.audio_editor import default_audio_state, render_audio_editor_view
+from src.ui.progress import ProgressSnapshot, build_progress_card, render_progress_bar
 from src.ui.menus import (
     build_instruction_forward_without_bot,
     build_instruction_how_to_use,
@@ -210,6 +211,26 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             raise AssertionError(f"Should have failed: {bad}")
         except ValueError:
             pass
+    # Progress card UI schema validation
+    assert "50%" in render_progress_bar(50.0)
+    validate_rich_message(
+        build_progress_card(
+            ProgressSnapshot(
+                title="Создание: 🎬 Видео",
+                stage="🎞 Кодирование основы (1/2)",
+                percent=52.0,
+                current_sec=15.0,
+                total_sec=30.0,
+                speed_x=3.4,
+                fps=64.0,
+                size_bytes=4_200_000,
+                eta_sec=4.4,
+                elapsed_sec=5.0,
+                effects_summary=["Растяжение: 16:9", "Bassboost 500% Фонк (80 Гц)"],
+            )
+        ),
+        "progress_card",
+    )
     print("  ✓ All Rich Message views & time parser passed!")
 
 
@@ -323,11 +344,19 @@ async def test_media_pipelines(tmp: Path, outros: OutroManager) -> None:
 
     st_v_wide = default_video_state("video")
     st_v_wide.update({"format": "video", "video_stretch": "16_9", "outro": "okak"})
+    prog_events: list[RenderProgress] = []
+
+    async def _collect_prog(ev: RenderProgress) -> None:
+        prog_events.append(ev)
+
     res_v_wide = await render_video(
-        vid_path, tmp / "out_video_wide", duration=vpr.duration, has_audio=True, state=st_v_wide, outros=outros
+        vid_path, tmp / "out_video_wide", duration=vpr.duration, has_audio=True,
+        state=st_v_wide, outros=outros, on_progress=_collect_prog,
     )
     wide_pr = await probe_media(res_v_wide.path)
     assert abs(wide_pr.width - 1138) <= 2 and wide_pr.height == 640, f"Expected ~1138x640, got {wide_pr.width}x{wide_pr.height}"
+    assert len(prog_events) >= 4, f"Expected live FFmpeg progress events, got {len(prog_events)}"
+    assert any(ev.percent is not None and ev.percent >= 90.0 for ev in prog_events)
 
     st_v_w2 = default_video_state("video")
     st_v_w2.update({"format": "video", "video_stretch": "w20"})
@@ -484,10 +513,18 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         async def send_chat_action(self, chat_id, action):
             return True
 
-        async def download_file(self, file_id, dest_path: Path):
+        async def download_file(self, file_id, dest_path: Path, on_progress=None):
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(tmp / "sample.mp4", dest_path)
+            if on_progress:
+                sz = dest_path.stat().st_size
+                await on_progress(sz, sz)
             return dest_path
+
+        async def send_video(self, chat_id, video_path, **_):
+            self._msg_id += 1
+            self.calls.append(("sendVideo", str(video_path)))
+            return {"message_id": self._msg_id}
 
     cfg = Config(
         bot_token="test",
@@ -567,6 +604,10 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         await handle_update(app, {"update_id": 13, "message": {"message_id": 6, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "2:1"}})
         sess = await db.get_session(sid)
         assert sess and sess.state["video_stretch"] == "ar:2:1" and sess.view == "main" and sess.preview_sig != sig_16_9
+
+        # Export video via router (`go`) and confirm live progress card + sendVideo executed cleanly
+        await handle_update(app, {"update_id": 135, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:go", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        assert any(name == "sendVideo" for name, _ in mock_api.calls), "Expected sendVideo call on export"
 
         # Close editor
         await handle_update(app, {"update_id": 14, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:close", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})

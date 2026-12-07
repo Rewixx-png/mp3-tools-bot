@@ -7,6 +7,7 @@ Full async FFmpeg + Mutagen rendering pipelines for:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,43 @@ class RenderResult:
     thumbnail_path: Path | None = None
 
 
+@dataclass
+class RenderProgress:
+    stage: str
+    percent: float | None = None
+    current_sec: float | None = None
+    total_sec: float | None = None
+    speed_x: float | None = None
+    fps: float | None = None
+    size_bytes: int | None = None
+    eta_sec: float | None = None
+    force: bool = False
+
+
+ProgressCallback = Callable[[RenderProgress], Awaitable[None]]
+
+
+def _parse_ffmpeg_time_sec(data: dict[str, str]) -> float | None:
+    for key in ("out_time_us", "out_time_ms"):
+        raw = (data.get(key) or "").strip()
+        if raw and raw != "N/A":
+            try:
+                val = int(raw)
+                if val >= 0:
+                    return val / 1_000_000.0
+            except ValueError:
+                pass
+    raw_t = (data.get("out_time") or "").strip()
+    if raw_t and raw_t != "N/A" and ":" in raw_t:
+        parts = raw_t.split(":")
+        if len(parts) == 3:
+            try:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            except ValueError:
+                pass
+    return None
+
+
 async def _run_ffmpeg(cmd: list[str], label: str) -> None:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -45,6 +83,123 @@ async def _run_ffmpeg(cmd: list[str], label: str) -> None:
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
         tail = stderr.decode("utf-8", errors="replace")[-800:]
+        raise RuntimeError(f"FFmpeg failed ({label}):\n{tail}")
+
+
+async def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    label: str,
+    *,
+    stage: str,
+    expected_duration: float | None = None,
+    pct_start: float = 0.0,
+    pct_end: float = 100.0,
+    on_progress: ProgressCallback | None = None,
+) -> None:
+    if on_progress is None:
+        await _run_ffmpeg(cmd, label)
+        return
+
+    prog_cmd = [cmd[0], "-y", "-progress", "pipe:1", "-nostats", *(cmd[2:] if len(cmd) > 1 and cmd[1] == "-y" else cmd[1:])]
+    await on_progress(
+        RenderProgress(
+            stage=stage,
+            percent=pct_start,
+            current_sec=0.0 if expected_duration else None,
+            total_sec=expected_duration,
+            force=True,
+        )
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        *prog_cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stderr_buf = bytearray()
+
+    async def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            chunk = await proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_buf.extend(chunk)
+            if len(stderr_buf) > 8192:
+                del stderr_buf[:-4096]
+
+    async def _read_progress() -> None:
+        assert proc.stdout is not None
+        cur: dict[str, str] = {}
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            cur[k] = v
+            if k == "progress":
+                is_end = v == "end"
+                out_sec = _parse_ffmpeg_time_sec(cur)
+                size_bytes: int | None = None
+                raw_sz = cur.get("total_size", "")
+                if raw_sz.isdigit():
+                    size_bytes = int(raw_sz)
+                speed_x: float | None = None
+                raw_spd = cur.get("speed", "").rstrip("x").strip()
+                if raw_spd and raw_spd != "N/A":
+                    try:
+                        sv = float(raw_spd)
+                        if sv > 0:
+                            speed_x = sv
+                    except ValueError:
+                        pass
+                fps: float | None = None
+                raw_fps = cur.get("fps", "").strip()
+                if raw_fps and raw_fps != "N/A":
+                    try:
+                        fv = float(raw_fps)
+                        if fv > 0:
+                            fps = fv
+                    except ValueError:
+                        pass
+
+                frac: float | None = None
+                eta_sec: float | None = None
+                if is_end:
+                    frac = 1.0
+                    eta_sec = 0.0
+                    if expected_duration and (out_sec is None or out_sec < expected_duration):
+                        out_sec = expected_duration
+                elif expected_duration and expected_duration > 0 and out_sec is not None:
+                    frac = max(0.0, min(0.99, out_sec / expected_duration))
+                    if speed_x and speed_x > 0.01:
+                        eta_sec = max(0.0, (expected_duration - out_sec) / speed_x)
+
+                pct = (pct_start + frac * (pct_end - pct_start)) if frac is not None else None
+                await on_progress(
+                    RenderProgress(
+                        stage=stage,
+                        percent=pct,
+                        current_sec=out_sec,
+                        total_sec=expected_duration,
+                        speed_x=speed_x,
+                        fps=fps,
+                        size_bytes=size_bytes,
+                        eta_sec=eta_sec,
+                        force=is_end,
+                    )
+                )
+                cur.clear()
+
+    await asyncio.gather(_read_progress(), _drain_stderr())
+    await proc.wait()
+    if proc.returncode != 0:
+        tail = stderr_buf.decode("utf-8", errors="replace")[-800:]
         raise RuntimeError(f"FFmpeg failed ({label}):\n{tail}")
 
 
@@ -111,6 +266,7 @@ async def render_audio(
     *,
     duration: float,
     state: dict[str, Any],
+    on_progress: ProgressCallback | None = None,
 ) -> RenderResult:
     """Render Audio Editor output (either MP3 or OGG Opus voice)."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -125,6 +281,7 @@ async def render_audio(
     trim_end = state.get("trim_end")
 
     ss, raw_len = _compute_trim(duration, trim_start, trim_end)
+    expected_out_dur = estimate_effective_duration(duration, state, is_audio=True) or None
 
     cmd = ["ffmpeg", "-y"]
     if ss > 0:
@@ -157,7 +314,15 @@ async def render_audio(
             "-application", "audio",
             str(out_path),
         ]
-        await _run_ffmpeg(cmd, "audio->voice")
+        await _run_ffmpeg_with_progress(
+            cmd,
+            "audio->voice",
+            stage="🎤 Кодирование голосового (Opus)",
+            expected_duration=expected_out_dur,
+            pct_start=4.0,
+            pct_end=94.0,
+            on_progress=on_progress,
+        )
         pr = await probe_media(out_path)
         return RenderResult(path=out_path, duration=max(1, int(round(pr.duration))))
 
@@ -171,7 +336,25 @@ async def render_audio(
         "-ac", "2",
         str(out_path),
     ]
-    await _run_ffmpeg(cmd, "audio->mp3")
+    await _run_ffmpeg_with_progress(
+        cmd,
+        "audio->mp3",
+        stage="🎵 Кодирование MP3 (256 kbps)",
+        expected_duration=expected_out_dur,
+        pct_start=4.0,
+        pct_end=90.0,
+        on_progress=on_progress,
+    )
+
+    if on_progress:
+        await on_progress(
+            RenderProgress(
+                stage="🏷 Запись ID3-тегов и обложки",
+                percent=93.0,
+                size_bytes=out_path.stat().st_size if out_path.exists() else None,
+                force=True,
+            )
+        )
 
     artist = state.get("artist")
     title = state.get("title")
@@ -200,6 +383,7 @@ async def render_video(
     state: dict[str, Any],
     outros: OutroManager,
     preview_only: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> RenderResult:
     """
     Render Video Editor output into one of:
@@ -246,14 +430,31 @@ async def render_video(
         )
         if af:
             cmd += ["-af", ",".join(af)]
+        expected_aud_dur = estimate_effective_duration(duration, state, is_audio=False) or None
         if fmt == "voice":
             out_path = work_dir / "video_voice.ogg"
             cmd += ["-vn", "-c:a", "libopus", "-b:a", "64k", "-ar", "48000", "-ac", "1", str(out_path)]
-            await _run_ffmpeg(cmd, "video->voice")
+            await _run_ffmpeg_with_progress(
+                cmd,
+                "video->voice",
+                stage="🎤 Извлечение голосового (Opus)",
+                expected_duration=expected_aud_dur,
+                pct_start=4.0,
+                pct_end=94.0,
+                on_progress=on_progress,
+            )
         else:
             out_path = work_dir / "video_audio.mp3"
             cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", "256k", "-ar", "44100", "-ac", "2", str(out_path)]
-            await _run_ffmpeg(cmd, "video->mp3")
+            await _run_ffmpeg_with_progress(
+                cmd,
+                "video->mp3",
+                stage="🎵 Извлечение MP3 (256 kbps)",
+                expected_duration=expected_aud_dur,
+                pct_start=4.0,
+                pct_end=94.0,
+                on_progress=on_progress,
+            )
         pr = await probe_media(out_path)
         return RenderResult(path=out_path, duration=max(1, int(round(pr.duration))))
 
@@ -364,12 +565,44 @@ async def render_video(
         "-movflags", "+faststart",
         str(main_out),
     ]
-    await _run_ffmpeg(cmd, f"video->{fmt}")
+    raw_est = raw_len if raw_len is not None else max(0.5, duration - ss)
+    expected_main_dur = max(0.5, raw_est / max(0.25, speed))
+    if max_out is not None:
+        expected_main_dur = min(expected_main_dur, max_out)
+
+    if preview_only:
+        stage1_label = "👁 Рендер превью (5 сек)"
+    elif outro_spec is not None:
+        stage1_label = "🎞 Кодирование основы (1/2)"
+    elif fmt == "circle":
+        stage1_label = "⭕ Кодирование кружка (512×512)"
+    elif fmt == "gif":
+        stage1_label = "🎞 Кодирование GIF"
+    else:
+        stage1_label = "🎬 Кодирование видео"
+
+    await _run_ffmpeg_with_progress(
+        cmd,
+        f"video->{fmt}",
+        stage=stage1_label,
+        expected_duration=expected_main_dur,
+        pct_start=4.0,
+        pct_end=64.0 if outro_spec is not None else 91.0,
+        on_progress=on_progress,
+    )
 
     final_path = main_out
 
     # Second pass (if outro effect is selected): seamlessly scale & concatenate outro
     if outro_spec is not None:
+        if on_progress:
+            await on_progress(
+                RenderProgress(
+                    stage=f"✨ Подготовка эффекта «{outro_spec.title}» (2/2)",
+                    percent=66.0,
+                    force=True,
+                )
+            )
         outro_path = await outros.resolve_path(outro_spec.slug)
         main_probe = await probe_media(main_out)
         outro_probe = await probe_media(outro_path)
@@ -415,10 +648,28 @@ async def render_video(
                 "-movflags", "+faststart",
                 str(merged_out),
             ]
-        await _run_ffmpeg(cat_cmd, f"concat-outro->{fmt}")
+        expected_cat_dur = (main_probe.duration or expected_main_dur) + (outro_probe.duration or outro_dur)
+        await _run_ffmpeg_with_progress(
+            cat_cmd,
+            f"concat-outro->{fmt}",
+            stage=f"✨ Склейка с «{outro_spec.title}» (2/2)",
+            expected_duration=expected_cat_dur,
+            pct_start=68.0,
+            pct_end=92.0,
+            on_progress=on_progress,
+        )
         final_path = merged_out
 
     # Extract thumbnail for Telegram player
+    if on_progress:
+        await on_progress(
+            RenderProgress(
+                stage="🖼 Создание миниатюры",
+                percent=94.0,
+                size_bytes=final_path.stat().st_size if final_path.exists() else None,
+                force=True,
+            )
+        )
     pr = await probe_media(final_path)
     thumb_raw = work_dir / "out_thumb_raw.jpg"
     thumb_path: Path | None = None

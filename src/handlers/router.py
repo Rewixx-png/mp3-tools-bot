@@ -50,6 +50,7 @@ from ..ui.menus import (
     build_settings_prompt,
     build_start_menu,
 )
+from ..ui.progress import LiveProgressReporter
 from .app import BotApp
 
 log = logging.getLogger(__name__)
@@ -476,13 +477,41 @@ async def _handle_media_upload(
         )
         return
 
-    status = await app.api.send_message(chat_id, "⏳ Загружаю файл...", disable_notification=True)
+    kind_titles = {
+        "video": "Загрузка видео",
+        "video_note": "Загрузка кружка",
+        "audio": "Загрузка аудио",
+        "voice": "Загрузка голосового",
+    }
+    reporter = LiveProgressReporter(
+        app.api,
+        chat_id,
+        kind_titles.get(kind, "Загрузка файла"),
+        chat_action="typing",
+    )
+    await reporter.start("📥 Скачивание из Telegram", percent=5.0, total_bytes=file_size or None)
     uid = uuid.uuid4().hex[:10]
     user_dir = app.config.files_dir / str(user_id)
     local_path = user_dir / f"{uid}{ext}"
 
+    async def _on_dl_progress(done_bytes: int, total_bytes: int | None) -> None:
+        tot = total_bytes or file_size or None
+        pct = min(65.0, (done_bytes / tot) * 65.0) if tot and tot > 0 else 35.0
+        await reporter.update(
+            stage="📥 Скачивание из Telegram",
+            percent=pct,
+            size_bytes=done_bytes,
+            total_bytes=tot,
+        )
+
     try:
-        await app.api.download_file(obj["file_id"], local_path)
+        await app.api.download_file(obj["file_id"], local_path, on_progress=_on_dl_progress)
+        await reporter.update(
+            stage="🔍 Анализ медиа (ffprobe)",
+            percent=72.0,
+            size_bytes=local_path.stat().st_size if local_path.exists() else file_size or None,
+            force=True,
+        )
         pr = await probe_media(local_path)
 
         artist = pr.artist or obj.get("performer")
@@ -534,14 +563,20 @@ async def _handle_media_upload(
             has_audio=pr.has_audio,
             max_per_user=app.config.max_files_per_user,
         )
+        await reporter.update(
+            stage="🖼 Подготовка редактора и превью",
+            percent=90.0,
+            size_bytes=pr.size_bytes or file_size or None,
+            resolution=f"{pr.width} × {pr.height}" if pr.width and pr.height else None,
+            force=True,
+        )
         await app.open_editor_for_record(user_id=user_id, chat_id=chat_id, rec=rec)
     except Exception as exc:
         log.exception("Failed handling media upload from user %s", user_id)
         local_path.unlink(missing_ok=True)
         await app.api.send_message(chat_id, f"❌ Не удалось открыть файл: {exc}")
     finally:
-        if status and status.get("message_id"):
-            await app.api.delete_message(chat_id, int(status["message_id"]))
+        await reporter.close()
 
 
 # ── Callback Query Routing ────────────────────────────────────────────────────
