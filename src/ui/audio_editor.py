@@ -22,13 +22,18 @@ from ..media.filters import (
     SLOWED_MAP,
     SLOWED_OPTIONS,
     SPEED_OPTIONS,
-    UNDERWATER_SHORT_LABELS,
     format_bassboost,
     format_speed_btn,
+    format_underwater_btn,
 )
 from .bassboost import build_bassboost_freq_submenu, build_bassboost_submenu
-from .underwater import build_underwater_submenu
+from .underwater import (
+    build_underwater_fade_side_submenu,
+    build_underwater_range_submenu,
+    build_underwater_submenu,
+)
 from ..media.probe import format_audio_meta, format_duration
+from ..media.processor import estimate_effective_duration
 from ..rich import (
     btn,
     button_row,
@@ -54,6 +59,10 @@ def default_audio_state(rec: MediaRecord) -> dict[str, Any]:
         "slowed": "none",
         "audio_8d": "none",
         "underwater": "none",
+        "uw_start": None,
+        "uw_end": None,
+        "uw_fade_in": 0.0,
+        "uw_fade_out": 0.0,
         "speed": 1.0,
         "speed_pitch": False,
         "trim_start": None,
@@ -87,7 +96,21 @@ def render_audio_editor_view(
     if view == "8d":
         return _build_8d_submenu(sess)
     if view == "underwater":
-        return build_underwater_submenu(sess, "a")
+        return build_underwater_submenu(
+            sess, "a", max(0.5, estimate_effective_duration(rec.duration, sess.state, is_audio=True))
+        )
+    if view == "uw_range":
+        return build_underwater_range_submenu(
+            sess, "a", max(0.5, estimate_effective_duration(rec.duration, sess.state, is_audio=True))
+        )
+    if view == "uw_fin":
+        return build_underwater_fade_side_submenu(
+            sess, "a", max(0.5, estimate_effective_duration(rec.duration, sess.state, is_audio=True)), "in"
+        )
+    if view == "uw_fout":
+        return build_underwater_fade_side_submenu(
+            sess, "a", max(0.5, estimate_effective_duration(rec.duration, sess.state, is_audio=True)), "out"
+        )
     if view == "speed":
         return _build_speed_submenu(sess)
     if view == "trim":
@@ -145,7 +168,7 @@ def _build_main_audio_view(
     mst_lbl = MASTERING_MAP.get(st.get("mastering", "none"), MASTERING_OPTIONS[0]).label
     slw_lbl = SLOWED_MAP.get(st.get("slowed", "none"), SLOWED_OPTIONS[0]).label
     e8d_lbl = AUDIO_8D_MAP.get(st.get("audio_8d", "none"), AUDIO_8D_OPTIONS[0]).label
-    uw_lbl = UNDERWATER_SHORT_LABELS.get(str(st.get("underwater", "none")), "выкл")
+    uw_lbl = format_underwater_btn(st)
     spd_lbl = format_speed_btn(float(st.get("speed", 1.0)), bool(st.get("speed_pitch", False)))
 
     blocks.append(heading("Эффекты", size=5))

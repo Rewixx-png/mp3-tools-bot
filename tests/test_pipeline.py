@@ -147,8 +147,8 @@ async def test_ui_schemas(outros: OutroManager) -> None:
 
     for view in (
         "trim", "speed", "filter", "outro:0", "outro:1", "sound", "sound_wait",
-        "bassboost", "bb_freq", "underwater", "circle_align", "circle_bg", "stretch",
-        "fade", "fade_in", "fade_out",
+        "bassboost", "bb_freq", "underwater", "uw_range", "uw_fin", "uw_fout",
+        "circle_align", "circle_bg", "stretch", "fade", "fade_in", "fade_out",
     ):
         sess.view = view
         validate_rich_message(render_video_editor_view(sess, dummy_rec, outros), f"video_{view}")
@@ -172,7 +172,10 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             f"audio_main_{fmt}",
         )
 
-    for view in ("bassboost", "bb_freq", "underwater", "mastering", "slowed", "8d", "speed", "trim", "inp_artist", "inp_title", "inp_cover"):
+    for view in (
+        "bassboost", "bb_freq", "underwater", "uw_range", "uw_fin", "uw_fout",
+        "mastering", "slowed", "8d", "speed", "trim", "inp_artist", "inp_title", "inp_cover",
+    ):
         asess.view = view
         validate_rich_message(
             render_audio_editor_view(asess, dummy_rec, cover_media="attach://cover"),
@@ -487,15 +490,28 @@ async def test_media_pipelines(tmp: Path, outros: OutroManager) -> None:
         )
         assert res_uw.path.exists() and res_uw.path.stat().st_size > 1000, f"Underwater {uw.key} failed"
 
+    res_uw_dyn = await render_audio(
+        aud_path, tmp / "out_uw_dynamic", duration=4.0,
+        state={
+            "format": "audio", "underwater": "deep",
+            "uw_start": 0.5, "uw_end": 3.5, "uw_fade_in": 1.0, "uw_fade_out": 1.0,
+        },
+    )
+    assert res_uw_dyn.path.exists() and res_uw_dyn.path.stat().st_size > 1000
+
     res_uw_v = await render_audio(
         aud_path, tmp / "out_uw_voice", duration=4.0,
-        state={"format": "voice", "underwater": "classic"},
+        state={
+            "format": "voice", "underwater": "classic",
+            "uw_start": 0.5, "uw_end": 3.5, "uw_fade_in": 0.8, "uw_fade_out": 0.8,
+        },
     )
     assert (await probe_media(res_uw_v.path)).codec == "OPUS"
 
     st_v_fade = default_video_state("video")
     st_v_fade.update({
-        "format": "video", "underwater": "classic",
+        "format": "video", "underwater": "deep",
+        "uw_start": 0.4, "uw_end": 2.6, "uw_fade_in": 0.7, "uw_fade_out": 0.7,
         "fade_in": 1.0, "fade_out": 1.0, "fade_audio": True,
     })
     res_v_fade = await render_video(
@@ -672,11 +688,16 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         sess = await db.get_session(sid)
         assert sess and sess.state["video_stretch"] == "ar:2:1" and sess.view == "main" and sess.preview_sig != sig_16_9
 
-        # Test underwater + fade callbacks and strict duration validation on 3s clip (trimmed to 1s -> 0:01-0:02)
-        await handle_update(app, {"update_id": 131, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:uw:classic", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        # Test underwater (mode + range + smooth dive/surface) + fade callbacks
+        await handle_update(app, {"update_id": 131, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:uw:m:deep", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 1311, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:view:uw_range", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 1312, "message": {"message_id": 56, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "0:00-0:01"}})
+        await handle_update(app, {"update_id": 1313, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:uw:both", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
         await handle_update(app, {"update_id": 132, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:fade:both", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
         sess = await db.get_session(sid)
-        assert sess and sess.state["underwater"] == "classic" and sess.state["fade_in"] > 0 and sess.state["fade_out"] > 0
+        assert sess and sess.state["underwater"] == "deep" and sess.state["uw_start"] == 0.0 and sess.state["uw_end"] == 1.0
+        assert sess.state["uw_fade_in"] > 0 and sess.state["uw_fade_out"] > 0
+        assert sess.state["fade_in"] > 0 and sess.state["fade_out"] > 0
         await handle_update(app, {"update_id": 133, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:back", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
 
         # Export video via router (`go`) and confirm live progress card + sendVideo executed cleanly

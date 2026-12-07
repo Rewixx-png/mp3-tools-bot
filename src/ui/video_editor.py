@@ -36,10 +36,15 @@ from ..media.filters import (
     format_fade_sec,
     format_fade_summary,
     format_speed_btn,
+    format_underwater_btn,
     format_video_stretch,
 )
 from .bassboost import build_bassboost_freq_submenu, build_bassboost_submenu
-from .underwater import build_underwater_submenu
+from .underwater import (
+    build_underwater_fade_side_submenu,
+    build_underwater_range_submenu,
+    build_underwater_submenu,
+)
 from ..media.outros import OutroManager
 from ..media.probe import format_duration, format_size
 from ..media.processor import effective_visual_duration, estimate_effective_duration
@@ -73,6 +78,10 @@ def default_video_state(kind: str) -> dict[str, Any]:
         "replace_audio_path": None,
         "bassboost": 0,
         "underwater": "none",
+        "uw_start": None,
+        "uw_end": None,
+        "uw_fade_in": 0.0,
+        "uw_fade_out": 0.0,
         "circle_fit": "crop",
         "circle_align": "center",
         "circle_bg": "original",
@@ -138,7 +147,17 @@ def render_video_editor_view(
     if view == "bb_freq":
         return build_bassboost_freq_submenu(sess, "v")
     if view == "underwater":
-        return build_underwater_submenu(sess, "v")
+        return build_underwater_submenu(sess, "v", effective_visual_duration(rec.duration, sess.state, outros))
+    if view == "uw_range":
+        return build_underwater_range_submenu(sess, "v", effective_visual_duration(rec.duration, sess.state, outros))
+    if view == "uw_fin":
+        return build_underwater_fade_side_submenu(
+            sess, "v", effective_visual_duration(rec.duration, sess.state, outros), "in"
+        )
+    if view == "uw_fout":
+        return build_underwater_fade_side_submenu(
+            sess, "v", effective_visual_duration(rec.duration, sess.state, outros), "out"
+        )
     if view == "circle_align":
         return _build_circle_align_submenu(sess)
     if view == "circle_bg":
@@ -248,7 +267,7 @@ def _build_main_video_view(
         blocks.append(heading("Звук", size=5))
         snd_label = VIDEO_SOUND_LABELS.get(st.get("sound_mode", "original"), "Оригинал")
         bb_label = format_bassboost(st)
-        uw_label = UNDERWATER_SHORT_LABELS.get(str(st.get("underwater", "none")), "выкл")
+        uw_label = format_underwater_btn(st)
         blocks.append(
             button_row(
                 [

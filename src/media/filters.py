@@ -302,22 +302,21 @@ UNDERWATER_OPTIONS: list[Preset] = [
         "light",
         "💧 Лёгкий",
         "highpass=f=32:p=2,lowpass=f=950:p=2:w=0.707,lowpass=f=1350:p=2:w=0.707,"
-        "equalizer=f=160:t=q:w=1.0:g=2.5,aecho=0.88:0.88:26|48:0.18|0.11,"
-        "volume=1.35,alimiter=limit=0.95",
+        "equalizer=f=160:t=q:w=1.0:g=2.5,aecho=0.80:0.75:26|48:0.18|0.11,volume=1.35",
     ),
     Preset(
         "classic",
         "🌊 Классика",
         "highpass=f=32:p=2,lowpass=f=580:p=2:w=0.707,lowpass=f=820:p=2:w=0.707,"
         "equalizer=f=150:t=q:w=0.9:g=3.2,equalizer=f=340:t=q:w=1.2:g=1.2,"
-        "aecho=0.85:0.86:32|62:0.24|0.16,volume=1.55,alimiter=limit=0.95",
+        "aecho=0.80:0.75:32|62:0.24|0.16,volume=1.55",
     ),
     Preset(
         "deep",
         "🫧 Глубокий",
         "highpass=f=30:p=2,lowpass=f=360:p=2:w=0.707,lowpass=f=520:p=2:w=0.707,"
         "equalizer=f=120:t=q:w=0.85:g=4.0,"
-        "aecho=0.82:0.85:40|78|118:0.28|0.18|0.11,volume=1.75,alimiter=limit=0.95",
+        "aecho=0.80:0.75:40|78|118:0.28|0.18|0.11,volume=1.75",
     ),
 ]
 UNDERWATER_MAP = {p.key: p for p in UNDERWATER_OPTIONS}
@@ -327,6 +326,86 @@ UNDERWATER_SHORT_LABELS: dict[str, str] = {
     "classic": "Классика",
     "deep": "Глубокий",
 }
+
+
+@dataclass(frozen=True)
+class UnderwaterConfig:
+    mode: str = "none"
+    start: float | None = None
+    end: float | None = None
+    fade_in: float = 0.0
+    fade_out: float = 0.0
+
+
+def get_underwater_config(state: dict[str, Any]) -> UnderwaterConfig:
+    mode = str(state.get("underwater") or "none")
+    if mode not in UNDERWATER_MAP:
+        mode = "none"
+    s_raw = state.get("uw_start")
+    e_raw = state.get("uw_end")
+    start = max(0.0, float(s_raw)) if s_raw is not None else None
+    end = max(0.0, float(e_raw)) if e_raw is not None else None
+    fi = max(0.0, float(state.get("uw_fade_in") or 0.0))
+    fo = max(0.0, float(state.get("uw_fade_out") or 0.0))
+    return UnderwaterConfig(mode=mode, start=start, end=end, fade_in=fi, fade_out=fo)
+
+
+def underwater_segment_duration(cfg: UnderwaterConfig, total_duration: float) -> float:
+    """Duration of the active underwater interval inside `total_duration`."""
+    dur = max(0.5, float(total_duration or 0.0))
+    s = max(0.0, cfg.start or 0.0)
+    e = min(dur, cfg.end) if cfg.end is not None else dur
+    if e <= s:
+        return dur
+    return max(0.5, round(e - s, 2))
+
+
+def format_underwater_btn(state: dict[str, Any]) -> str:
+    cfg = get_underwater_config(state)
+    if cfg.mode == "none":
+        return "выкл"
+    lbl = UNDERWATER_SHORT_LABELS.get(cfg.mode, cfg.mode)
+    extras: list[str] = []
+    if cfg.start is not None or cfg.end is not None:
+        s_m, s_s = divmod(int(round(cfg.start or 0.0)), 60)
+        if cfg.end is not None:
+            e_m, e_s = divmod(int(round(cfg.end)), 60)
+            extras.append(f"{s_m}:{s_s:02d}–{e_m}:{e_s:02d}")
+        else:
+            extras.append(f"с {s_m}:{s_s:02d}")
+    if cfg.fade_in > 0 and cfg.fade_out > 0:
+        extras.append(f"↑{format_fade_sec(cfg.fade_in)}↓{format_fade_sec(cfg.fade_out)}")
+    elif cfg.fade_in > 0:
+        extras.append(f"↑{format_fade_sec(cfg.fade_in)}")
+    elif cfg.fade_out > 0:
+        extras.append(f"↓{format_fade_sec(cfg.fade_out)}")
+    return f"{lbl} ({' '.join(extras)})" if extras else lbl
+
+
+def _build_underwater_wet_expr(start: float, end: float, fade_in: float, fade_out: float) -> str:
+    """
+    Build a continuous cosine S-curve wet-mix expression w(t) in [0, 1] for FFmpeg `volume`:
+      - 0 before `start` and after `end`
+      - smooth half-cosine ramp 0 -> 1 over [start, start + fade_in]
+      - 1 over [start + fade_in, end - fade_out]
+      - smooth half-cosine ramp 1 -> 0 over [end - fade_out, end]
+    """
+    t_in_end = start + fade_in
+    t_out_start = max(t_in_end, end - fade_out)
+
+    # Build nested if(lt(t, ...), ..., ...) from the end backwards
+    expr = "0"
+    if fade_out > 1e-4:
+        expr = f"if(lt(t,{end:.3f}),0.5*(1-cos(PI*({end:.3f}-t)/{fade_out:.3f})),{expr})"
+    if t_out_start > t_in_end + 1e-4:
+        expr = f"if(lt(t,{t_out_start:.3f}),1,{expr})"
+    elif fade_out <= 1e-4 and end > t_in_end + 1e-4:
+        expr = f"if(lt(t,{end:.3f}),1,{expr})"
+    if fade_in > 1e-4:
+        expr = f"if(lt(t,{t_in_end:.3f}),0.5*(1-cos(PI*(t-{start:.3f})/{fade_in:.3f})),{expr})"
+    if start > 1e-4:
+        expr = f"if(lt(t,{start:.3f}),0,{expr})"
+    return expr
 
 # ── Video / GIF Fade In / Fade Out Helpers ────────────────────────────────────
 
@@ -963,7 +1042,7 @@ def build_audio_effects_chain(
         chain.append(bb)
     uw = UNDERWATER_MAP.get(underwater)
     if uw and uw.ffmpeg_expr:
-        chain.append(uw.ffmpeg_expr)
+        chain.append(f"{uw.ffmpeg_expr},alimiter=limit=0.95")
     mst = MASTERING_MAP.get(mastering)
     if mst and mst.ffmpeg_expr:
         chain.append(mst.ffmpeg_expr)
@@ -971,3 +1050,98 @@ def build_audio_effects_chain(
     if eff8d and eff8d.ffmpeg_expr:
         chain.append(eff8d.ffmpeg_expr)
     return chain
+
+
+def build_audio_filtergraph(
+    in_label: str,
+    out_label: str,
+    *,
+    speed: float = 1.0,
+    speed_pitch: bool = False,
+    bassboost: int = 0,
+    bassboost_cfg: BassboostConfig | None = None,
+    underwater: str = "none",
+    underwater_cfg: UnderwaterConfig | None = None,
+    expected_duration: float | None = None,
+    mastering: str = "none",
+    slowed: str = "none",
+    audio_8d: str = "none",
+    volume: float = 1.0,
+    post_filters: list[str] | None = None,
+) -> str | None:
+    """
+    Build a complete FFmpeg `filter_complex` audio segment `[in_label]...[out_label]`.
+    Supports both simple linear chains and dynamic time-ranged / crossfaded Underwater
+    wet-dry mixing (`asplit` + cosine `volume:eval=frame` + `amix`).
+    Returns `None` if no filters are needed at all.
+    """
+    uw_cfg = underwater_cfg or UnderwaterConfig(mode=underwater)
+    uw_preset = UNDERWATER_MAP.get(uw_cfg.mode)
+    uw_active = bool(uw_preset and uw_preset.ffmpeg_expr)
+
+    pre: list[str] = []
+    if abs(volume - 1.0) > 1e-4:
+        pre.append(f"volume={volume:.2f}")
+    if abs(speed - 1.0) > 1e-4:
+        if speed_pitch:
+            pre.append(f"aresample=44100,asetrate=44100*{speed:.4f},aresample=44100")
+        else:
+            pre.extend(_atempo_chain(speed))
+    slw = SLOWED_MAP.get(slowed)
+    if slw and slw.ffmpeg_expr:
+        pre.append(slw.ffmpeg_expr)
+    bb = build_bassboost_filter(bassboost, cfg=bassboost_cfg)
+    if bb:
+        pre.append(bb)
+
+    post: list[str] = []
+    mst = MASTERING_MAP.get(mastering)
+    if mst and mst.ffmpeg_expr:
+        post.append(mst.ffmpeg_expr)
+    eff8d = AUDIO_8D_MAP.get(audio_8d)
+    if eff8d and eff8d.ffmpeg_expr:
+        post.append(eff8d.ffmpeg_expr)
+    if post_filters:
+        post.extend(post_filters)
+
+    # Check if dynamic wet/dry underwater automation (interval or smooth dive/surface) is needed
+    needs_dynamic_uw = uw_active and (
+        uw_cfg.start is not None
+        or uw_cfg.end is not None
+        or uw_cfg.fade_in > 0.0
+        or uw_cfg.fade_out > 0.0
+    )
+
+    if needs_dynamic_uw:
+        dur = max(0.5, float(expected_duration or 60.0))
+        start = max(0.0, float(uw_cfg.start or 0.0))
+        end = min(dur, float(uw_cfg.end)) if uw_cfg.end is not None else dur
+        if end > start + 0.05:
+            seg_len = end - start
+            fi, fo = clamp_fade_pair(uw_cfg.fade_in, uw_cfg.fade_out, seg_len)
+            # Subtle 30ms anti-click ramp when toggling mid-clip with 0 fade
+            if start > 0.01 and fi <= 1e-4:
+                fi = min(0.03, seg_len / 4.0)
+            if end < dur - 0.01 and fo <= 1e-4:
+                fo = min(0.03, seg_len / 4.0)
+            wet_expr = _build_underwater_wet_expr(start, end, fi, fo)
+            dry_expr = f"1-({wet_expr})"
+
+            parts: list[str] = []
+            pre_chain = [*pre, "asetpts=PTS-STARTPTS", "asplit=2"]
+            parts.append(f"[{in_label}]{','.join(pre_chain)}[__uw_dry][__uw_wet_in]")
+            parts.append(f"[__uw_wet_in]{uw_preset.ffmpeg_expr}[__uw_wet]")
+            parts.append(f"[__uw_dry]volume='{dry_expr}':eval=frame[__uw_dry_g]")
+            parts.append(f"[__uw_wet]volume='{wet_expr}':eval=frame[__uw_wet_g]")
+            mix_post = ["amix=inputs=2:duration=first:dropout_transition=0:normalize=0", "alimiter=limit=0.95", *post]
+            parts.append(f"[__uw_dry_g][__uw_wet_g]{','.join(mix_post)}[{out_label}]")
+            return ";".join(parts)
+
+    # Linear fast path (no dynamic underwater automation)
+    linear: list[str] = list(pre)
+    if uw_active and not needs_dynamic_uw:
+        linear.append(f"{uw_preset.ffmpeg_expr},alimiter=limit=0.95")
+    linear.extend(post)
+    if not linear:
+        return None
+    return f"[{in_label}]{','.join(linear)}[{out_label}]"

@@ -32,12 +32,14 @@ from ..media.filters import (
     apply_bassboost_style,
     format_fade_sec,
     get_bassboost_config,
+    get_underwater_config,
     is_valid_video_stretch,
     parse_bassboost_freq,
     parse_bassboost_input,
     parse_combined_fade_input,
     parse_single_fade_input,
     parse_video_stretch,
+    underwater_segment_duration,
     validate_single_fade,
 )
 from ..media.probe import (
@@ -45,7 +47,7 @@ from ..media.probe import (
     parse_time_interval,
     probe_media,
 )
-from ..media.processor import effective_visual_duration
+from ..media.processor import effective_visual_duration, estimate_effective_duration
 from ..rich import extract_first_photo_file_id
 from ..tg_api import UploadFile
 from ..ui.menus import (
@@ -491,6 +493,64 @@ async def _handle_session_pending_input(
         await app.render_video_session(sess, rec)
         return True
 
+    if pending == "uw_range":
+        total_dur = _effective_duration_for_session(sess, rec, app)
+        if text.strip().lower() in ("весь", "сброс", "reset", "all", "0"):
+            sess.state["uw_start"] = None
+            sess.state["uw_end"] = None
+        else:
+            try:
+                start, end = parse_time_interval(text, total_dur)
+            except ValueError as exc:
+                await app.api.send_message(chat_id, f"⚠️ {exc}")
+                return True
+            sess.state["uw_start"] = start
+            sess.state["uw_end"] = end
+            if str(sess.state.get("underwater") or "none") == "none":
+                sess.state["underwater"] = "classic"
+        sess.view = "underwater"
+        sess.pending_input = "underwater"
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        await _render_session(app, sess, rec)
+        return True
+
+    if pending == "underwater":
+        cfg = get_underwater_config(sess.state)
+        seg_dur = underwater_segment_duration(cfg, _effective_duration_for_session(sess, rec, app))
+        try:
+            new_in, new_out = parse_combined_fade_input(text, cfg.fade_in, cfg.fade_out, seg_dur)
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
+            return True
+        sess.state["uw_fade_in"] = new_in
+        sess.state["uw_fade_out"] = new_out
+        if (new_in > 0 or new_out > 0) and cfg.mode == "none":
+            sess.state["underwater"] = "classic"
+        sess.view = "underwater"
+        sess.pending_input = "underwater"
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        await _render_session(app, sess, rec)
+        return True
+
+    if pending in ("uw_fin", "uw_fout"):
+        side = "in" if pending == "uw_fin" else "out"
+        cfg = get_underwater_config(sess.state)
+        seg_dur = underwater_segment_duration(cfg, _effective_duration_for_session(sess, rec, app))
+        other = cfg.fade_out if side == "in" else cfg.fade_in
+        try:
+            val = parse_single_fade_input(text, side, other, seg_dur)
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
+            return True
+        sess.state["uw_fade_in" if side == "in" else "uw_fade_out"] = val
+        if val > 0 and cfg.mode == "none":
+            sess.state["underwater"] = "classic"
+        sess.view = "underwater"
+        sess.pending_input = "underwater"
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        await _render_session(app, sess, rec)
+        return True
+
     if pending in ("artist", "title"):
         sess.state[pending] = text[:120]
         sess.view = "main"
@@ -810,6 +870,124 @@ def _apply_bassboost_callback(sess: EditorSession, parts: list[str]) -> None:
     sess.pending_input = "bassboost"
 
 
+def _effective_duration_for_session(sess: EditorSession, rec: Any, app: BotApp) -> float:
+    if sess.editor_type == "video":
+        return effective_visual_duration(rec.duration, sess.state, app.outros)
+    return max(0.5, estimate_effective_duration(rec.duration, sess.state, is_audio=True))
+
+
+async def _render_session(app: BotApp, sess: EditorSession, rec: Any) -> None:
+    if sess.editor_type == "video":
+        await app.render_video_session(sess, rec)
+    else:
+        await app.render_audio_session(sess, rec)
+
+
+async def _handle_underwater_callback(
+    app: BotApp,
+    cb_id: str,
+    sess: EditorSession,
+    rec: Any,
+    parts: list[str],
+) -> None:
+    """Shared Underwater Studio callback handler for both Video and Audio editors."""
+    if len(parts) < 4:
+        await app.api.answer_callback_query(cb_id)
+        return
+    total_dur = _effective_duration_for_session(sess, rec, app)
+    cfg = get_underwater_config(sess.state)
+    seg_dur = underwater_segment_duration(cfg, total_dur)
+    sub = parts[3]
+
+    if sub == "m" and len(parts) >= 5:
+        if parts[4] in UNDERWATER_MAP:
+            sess.state["underwater"] = parts[4]
+    elif sub in UNDERWATER_MAP:
+        sess.state["underwater"] = sub
+    elif sub == "r" and len(parts) >= 5:
+        preset = parts[4]
+        if preset == "f5":
+            sess.state["uw_start"], sess.state["uw_end"] = 0.0, min(5.0, round(total_dur, 2))
+        elif preset == "f10":
+            sess.state["uw_start"], sess.state["uw_end"] = 0.0, min(10.0, round(total_dur, 2))
+        elif preset == "f15":
+            sess.state["uw_start"], sess.state["uw_end"] = 0.0, min(15.0, round(total_dur, 2))
+        elif preset == "a5":
+            if total_dur <= 5.5:
+                await app.api.answer_callback_query(
+                    cb_id,
+                    f"Ролик слишком короткий ({format_fade_sec(total_dur)}). Пришлите интервал вручную, например: 2-",
+                    show_alert=True,
+                )
+                return
+            sess.state["uw_start"], sess.state["uw_end"] = 5.0, round(total_dur, 2)
+        elif preset == "l10":
+            sess.state["uw_start"], sess.state["uw_end"] = max(0.0, round(total_dur - 10.0, 2)), round(total_dur, 2)
+        elif preset == "reset":
+            sess.state["uw_start"], sess.state["uw_end"] = None, None
+        if preset != "reset" and cfg.mode == "none":
+            sess.state["underwater"] = "classic"
+    elif sub == "foff":
+        sess.state["uw_fade_in"] = 0.0
+        sess.state["uw_fade_out"] = 0.0
+    elif sub == "both":
+        val = min(DEFAULT_FADE_SEC, max(0.2, round(seg_dur / 2.0, 1)))
+        sess.state["uw_fade_in"] = val
+        sess.state["uw_fade_out"] = val
+        if cfg.mode == "none":
+            sess.state["underwater"] = "classic"
+    elif sub == "tin":
+        if cfg.fade_in > 0:
+            sess.state["uw_fade_in"] = 0.0
+        else:
+            avail = max(0.0, round(seg_dur - cfg.fade_out, 1))
+            if avail < 0.2:
+                half = format_fade_sec(round(seg_dur / 2.0, 1))
+                await app.api.answer_callback_query(
+                    cb_id,
+                    f"Нет места: выход уже {format_fade_sec(cfg.fade_out)} из {format_fade_sec(seg_dur)}. "
+                    f"Уменьшите выход (например до {half}).",
+                    show_alert=True,
+                )
+                return
+            sess.state["uw_fade_in"] = min(DEFAULT_FADE_SEC, avail)
+            if cfg.mode == "none":
+                sess.state["underwater"] = "classic"
+    elif sub == "tout":
+        if cfg.fade_out > 0:
+            sess.state["uw_fade_out"] = 0.0
+        else:
+            avail = max(0.0, round(seg_dur - cfg.fade_in, 1))
+            if avail < 0.2:
+                half = format_fade_sec(round(seg_dur / 2.0, 1))
+                await app.api.answer_callback_query(
+                    cb_id,
+                    f"Нет места: погружение уже {format_fade_sec(cfg.fade_in)} из {format_fade_sec(seg_dur)}. "
+                    f"Уменьшите погружение (например до {half}).",
+                    show_alert=True,
+                )
+                return
+            sess.state["uw_fade_out"] = min(DEFAULT_FADE_SEC, avail)
+            if cfg.mode == "none":
+                sess.state["underwater"] = "classic"
+    elif sub == "s" and len(parts) >= 6 and parts[4] in ("in", "out"):
+        side = parts[4]
+        other = cfg.fade_out if side == "in" else cfg.fade_in
+        try:
+            validated = validate_single_fade(side, float(parts[5]), other, seg_dur)
+        except ValueError as exc:
+            await app.api.answer_callback_query(cb_id, str(exc)[:195], show_alert=True)
+            return
+        sess.state["uw_fade_in" if side == "in" else "uw_fade_out"] = validated
+        if validated > 0 and cfg.mode == "none":
+            sess.state["underwater"] = "classic"
+
+    sess.view = "underwater"
+    sess.pending_input = "underwater"
+    await app.api.answer_callback_query(cb_id)
+    await _render_session(app, sess, rec)
+
+
 # ── Video Editor Callbacks ────────────────────────────────────────────────────
 
 async def _handle_video_callback(
@@ -858,6 +1036,10 @@ async def _handle_video_callback(
                 return
             await app.api.answer_callback_query(cb_id, "👁 Генерирую превью...")
             await app.run_video_export(sess, rec, preview_only=True)
+            return
+
+        if cmd == "uw" and len(parts) >= 4:
+            await _handle_underwater_callback(app, cb_id, sess, rec, parts)
             return
 
         if cmd == "fade" and len(parts) >= 4:
@@ -955,7 +1137,7 @@ async def _handle_video_callback(
                 sess.pending_input = "bb_freq"
             elif target == "stretch":
                 sess.pending_input = "stretch"
-            elif target in ("fade", "fade_in", "fade_out"):
+            elif target in ("fade", "fade_in", "fade_out", "underwater", "uw_range", "uw_fin", "uw_fout"):
                 sess.pending_input = target
             else:
                 sess.pending_input = None
@@ -1012,12 +1194,6 @@ async def _handle_video_callback(
 
         elif cmd == "bb" and len(parts) >= 4:
             _apply_bassboost_callback(sess, parts)
-
-        elif cmd == "uw" and len(parts) >= 4:
-            if parts[3] in UNDERWATER_MAP:
-                sess.state["underwater"] = parts[3]
-            sess.view = "main"
-            sess.pending_input = None
 
         elif cmd == "cal" and len(parts) >= 4:
             if parts[3] in CIRCLE_ALIGN_LABELS:
@@ -1106,6 +1282,10 @@ async def _handle_audio_callback(
             await app.render_audio_session(sess, rec)
             return
 
+        if cmd == "uw" and len(parts) >= 4:
+            await _handle_underwater_callback(app, cb_id, sess, rec, parts)
+            return
+
         await app.api.answer_callback_query(cb_id)
 
         if cmd == "back":
@@ -1122,6 +1302,10 @@ async def _handle_audio_callback(
             pending_map = {
                 "bassboost": "bassboost",
                 "bb_freq": "bb_freq",
+                "underwater": "underwater",
+                "uw_range": "uw_range",
+                "uw_fin": "uw_fin",
+                "uw_fout": "uw_fout",
                 "trim": "trim",
                 "inp_artist": "artist",
                 "inp_title": "title",
@@ -1145,11 +1329,6 @@ async def _handle_audio_callback(
         elif cmd == "8d" and len(parts) >= 4:
             if parts[3] in AUDIO_8D_MAP:
                 sess.state["audio_8d"] = parts[3]
-            sess.view = "main"
-
-        elif cmd == "uw" and len(parts) >= 4:
-            if parts[3] in UNDERWATER_MAP:
-                sess.state["underwater"] = parts[3]
             sess.view = "main"
 
         elif cmd == "spd" and len(parts) >= 4:

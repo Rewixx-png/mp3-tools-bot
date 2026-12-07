@@ -17,12 +17,13 @@ from mutagen.id3 import APIC, ID3, TIT2, TPE1, ID3NoHeaderError
 from .filters import (
     SLOWED_SPEED_MULT,
     VIDEO_SOUND_VOLUME,
-    build_audio_effects_chain,
+    build_audio_filtergraph,
     build_circle_graph,
     build_video_scale_filters,
     build_video_transform_list,
     clamp_fade_pair,
     get_bassboost_config,
+    get_underwater_config,
 )
 from .outros import OutroManager
 from .preview import make_telegram_thumbnail
@@ -275,7 +276,7 @@ async def render_audio(
     speed = float(state.get("speed", 1.0))
     speed_pitch = bool(state.get("speed_pitch", False))
     bassboost_cfg = get_bassboost_config(state)
-    underwater = str(state.get("underwater", "none"))
+    underwater_cfg = get_underwater_config(state)
     mastering = str(state.get("mastering", "none"))
     slowed = str(state.get("slowed", "none"))
     audio_8d = str(state.get("audio_8d", "none"))
@@ -292,22 +293,25 @@ async def render_audio(
         cmd += ["-t", f"{raw_len:.2f}"]
     cmd += ["-i", str(source_path)]
 
-    af_chain = build_audio_effects_chain(
+    af_graph = build_audio_filtergraph(
+        "0:a",
+        "aout",
         speed=speed,
         speed_pitch=speed_pitch,
         bassboost_cfg=bassboost_cfg,
-        underwater=underwater,
+        underwater_cfg=underwater_cfg,
+        expected_duration=expected_out_dur,
         mastering=mastering,
         slowed=slowed,
         audio_8d=audio_8d,
     )
-    if af_chain:
-        cmd += ["-af", ",".join(af_chain)]
+    if af_graph:
+        cmd += ["-filter_complex", af_graph, "-map", "[aout]"]
 
     if fmt == "voice":
         out_path = work_dir / "voice.ogg"
         # Preserve stereo if 8D, slowed+reverb, or underwater is active; otherwise mono 48kHz Opus
-        channels = "2" if (audio_8d != "none" or slowed != "none" or underwater != "none") else "1"
+        channels = "2" if (audio_8d != "none" or slowed != "none" or underwater_cfg.mode != "none") else "1"
         cmd += [
             "-vn",
             "-c:a", "libopus",
@@ -408,7 +412,7 @@ async def render_video(
     replace_audio_raw = state.get("replace_audio_path")
     replace_audio = Path(replace_audio_raw) if replace_audio_raw and Path(replace_audio_raw).exists() else None
     bassboost_cfg = get_bassboost_config(state)
-    underwater = str(state.get("underwater", "none"))
+    underwater_cfg = get_underwater_config(state)
     circle_fit = str(state.get("circle_fit", "crop"))
     circle_align = str(state.get("circle_align", "center"))
     circle_bg = str(state.get("circle_bg", "original"))
@@ -432,15 +436,23 @@ async def render_video(
             cmd += ["-t", f"{raw_len:.2f}"]
         cmd += ["-i", str(audio_input)]
         vol = VIDEO_SOUND_VOLUME.get(sound_mode, 1.0)
-        af = build_audio_effects_chain(
-            speed=speed, speed_pitch=speed_pitch, bassboost_cfg=bassboost_cfg, underwater=underwater, volume=vol
-        )
-        if af:
-            cmd += ["-af", ",".join(af)]
         expected_aud_dur = estimate_effective_duration(duration, state, is_audio=False) or None
+        af_graph = build_audio_filtergraph(
+            "0:a",
+            "aout",
+            speed=speed,
+            speed_pitch=speed_pitch,
+            bassboost_cfg=bassboost_cfg,
+            underwater_cfg=underwater_cfg,
+            expected_duration=expected_aud_dur,
+            volume=vol,
+        )
+        if af_graph:
+            cmd += ["-filter_complex", af_graph, "-map", "[aout]"]
         if fmt == "voice":
             out_path = work_dir / "video_voice.ogg"
-            cmd += ["-vn", "-c:a", "libopus", "-b:a", "64k", "-ar", "48000", "-ac", "1", str(out_path)]
+            channels = "2" if underwater_cfg.mode != "none" else "1"
+            cmd += ["-vn", "-c:a", "libopus", "-b:a", "96k" if channels == "2" else "64k", "-ar", "48000", "-ac", channels, str(out_path)]
             await _run_ffmpeg_with_progress(
                 cmd,
                 "video->voice",
@@ -565,22 +577,28 @@ async def render_video(
         vol = VIDEO_SOUND_VOLUME.get(sound_mode, 1.0)
         eff_speed = 1.0 if extra_audio_idx is not None else speed
         eff_pitch = False if extra_audio_idx is not None else speed_pitch
-        af = build_audio_effects_chain(
+        post_af: list[str] = []
+        if fmt == "video" and has_fade and fade_audio:
+            post_af.append("asetpts=PTS-STARTPTS")
+            if fade_in > 0.0:
+                post_af.append(f"afade=t=in:st=0:d={fade_in:.3f}:curve=qsin")
+            if fade_out > 0.0:
+                fo_st = max(0.0, expected_main_dur - fade_out)
+                post_af.append(f"afade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:curve=qsin")
+        post_af.append("aresample=44100,aformat=channel_layouts=stereo")
+        af_graph = build_audio_filtergraph(
+            a_src,
+            "aout",
             speed=eff_speed,
             speed_pitch=eff_pitch,
             bassboost_cfg=bassboost_cfg,
-            underwater=underwater,
+            underwater_cfg=underwater_cfg,
+            expected_duration=expected_main_dur,
             volume=vol,
+            post_filters=post_af,
         )
-        if fmt == "video" and has_fade and fade_audio:
-            af.append("asetpts=PTS-STARTPTS")
-            if fade_in > 0.0:
-                af.append(f"afade=t=in:st=0:d={fade_in:.3f}:curve=qsin")
-            if fade_out > 0.0:
-                fo_st = max(0.0, expected_main_dur - fade_out)
-                af.append(f"afade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:curve=qsin")
-        af.append("aresample=44100,aformat=channel_layouts=stereo")
-        fc_parts.append(f"[{a_src}]{','.join(af)}[aout]")
+        assert af_graph is not None
+        fc_parts.append(af_graph)
         map_args += ["-map", "[aout]"]
         audio_codec_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-shortest"]
     elif need_audio_track:
