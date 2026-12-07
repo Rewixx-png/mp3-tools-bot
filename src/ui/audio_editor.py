@@ -17,7 +17,6 @@ from ..db import EditorSession, MediaRecord
 from ..media.filters import (
     AUDIO_8D_MAP,
     AUDIO_8D_OPTIONS,
-    BASSBOOST_PRESETS,
     MASTERING_MAP,
     MASTERING_OPTIONS,
     SLOWED_MAP,
@@ -26,6 +25,7 @@ from ..media.filters import (
     format_bassboost,
     format_speed_btn,
 )
+from .bassboost import build_bassboost_freq_submenu, build_bassboost_submenu
 from ..media.probe import format_audio_meta, format_duration
 from ..rich import (
     btn,
@@ -74,7 +74,9 @@ def render_audio_editor_view(
 ) -> dict[str, Any]:
     view = sess.view or "main"
     if view == "bassboost":
-        return _build_bassboost_submenu(sess)
+        return build_bassboost_submenu(sess, "a")
+    if view == "bb_freq":
+        return build_bassboost_freq_submenu(sess, "a")
     if view == "mastering":
         return _build_mastering_submenu(sess)
     if view == "slowed":
@@ -134,7 +136,7 @@ def _build_main_audio_view(
     )
 
     # ── Эффекты ───────────────────────────────────────────────────────────────
-    bb_lbl = format_bassboost(int(st.get("bassboost", 0)))
+    bb_lbl = format_bassboost(st)
     mst_lbl = MASTERING_MAP.get(st.get("mastering", "none"), MASTERING_OPTIONS[0]).label
     slw_lbl = SLOWED_MAP.get(st.get("slowed", "none"), SLOWED_OPTIONS[0]).label
     e8d_lbl = AUDIO_8D_MAP.get(st.get("audio_8d", "none"), AUDIO_8D_OPTIONS[0]).label
@@ -193,21 +195,6 @@ def _build_main_audio_view(
 
 
 # ── Submenus ──────────────────────────────────────────────────────────────────
-
-def _build_bassboost_submenu(sess: EditorSession) -> dict[str, Any]:
-    sid = sess.sid
-    cur = int(sess.state.get("bassboost", 0))
-    row = [toggle_btn(lbl, f"a:{sid}:bb:{val}", active=(cur == val)) for val, lbl in BASSBOOST_PRESETS]
-    blocks: list[dict[str, Any]] = [
-        heading("💥 Bassboost", size=3),
-        paragraph("Или пришлите число от 100 до 1000."),
-        button_row(row),
-    ]
-    if cur > 0 and cur not in {v for v, _ in BASSBOOST_PRESETS}:
-        blocks.insert(2, kv_table([("Сейчас", f"{cur}%")]))
-    blocks.append(button_row([btn("⬅️ Назад", f"a:{sid}:back")]))
-    return rich_message(blocks)
-
 
 def _build_mastering_submenu(sess: EditorSession) -> dict[str, Any]:
     sid = sess.sid

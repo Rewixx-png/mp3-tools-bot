@@ -18,6 +18,8 @@ from PIL import Image
 from ..db import EditorSession
 from ..media.filters import (
     AUDIO_8D_MAP,
+    BASSBOOST_DRIVE_ORDER,
+    BASSBOOST_WIDTH_ORDER,
     CIRCLE_ALIGN_LABELS,
     CIRCLE_BG_LABELS,
     CIRCLE_FIT_LABELS,
@@ -25,7 +27,11 @@ from ..media.filters import (
     SLOWED_MAP,
     VIDEO_FILTER_MAP,
     VIDEO_SOUND_LABELS,
+    apply_bassboost_style,
+    get_bassboost_config,
     is_valid_video_stretch,
+    parse_bassboost_freq,
+    parse_bassboost_input,
     parse_video_stretch,
 )
 from ..media.probe import (
@@ -390,13 +396,37 @@ async def _handle_session_pending_input(
         return True
 
     if pending == "bassboost":
-        clean = text.replace("%", "").strip()
-        if not clean.isdigit() or not (100 <= int(clean) <= 1000):
-            await app.api.send_message(chat_id, "⚠️ Введите целое число от 100 до 1000 (например: 450).")
+        try:
+            lvl, hz = parse_bassboost_input(text)
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
             return True
-        sess.state["bassboost"] = int(clean)
-        sess.view = "main"
-        sess.pending_input = None
+        if lvl is not None:
+            sess.state["bassboost"] = lvl
+        if hz is not None:
+            sess.state["bb_freq"] = hz
+            if lvl is None and int(sess.state.get("bassboost") or 0) <= 0:
+                sess.state["bassboost"] = 300
+        sess.view = "bassboost"
+        sess.pending_input = "bassboost"
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        if sess.editor_type == "video":
+            await app.render_video_session(sess, rec)
+        else:
+            await app.render_audio_session(sess, rec)
+        return True
+
+    if pending == "bb_freq":
+        try:
+            hz = parse_bassboost_freq(text)
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
+            return True
+        sess.state["bb_freq"] = hz
+        if int(sess.state.get("bassboost") or 0) <= 0:
+            sess.state["bassboost"] = 300
+        sess.view = "bassboost"
+        sess.pending_input = "bassboost"
         await app.api.delete_message(chat_id, int(msg["message_id"]))
         if sess.editor_type == "video":
             await app.render_video_session(sess, rec)
@@ -657,6 +687,51 @@ async def _handle_menu_callback(
     await app.api.answer_callback_query(cb_id)
 
 
+def _apply_bassboost_callback(sess: EditorSession, parts: list[str]) -> None:
+    """Shared Bassboost Studio callback handler for both Video and Audio editors."""
+    if len(parts) < 4:
+        return
+    sub = parts[3]
+    if sub == "off":
+        sess.state["bassboost"] = 0
+    elif sub == "st" and len(parts) >= 5:
+        apply_bassboost_style(sess.state, parts[4])
+    elif sub == "lv" and len(parts) >= 5 and parts[4].isdigit():
+        val = int(parts[4])
+        sess.state["bassboost"] = 0 if val <= 0 else max(100, min(1000, val))
+    elif sub == "drv":
+        cfg = get_bassboost_config(sess.state)
+        nxt = BASSBOOST_DRIVE_ORDER[(BASSBOOST_DRIVE_ORDER.index(cfg.drive) + 1) % len(BASSBOOST_DRIVE_ORDER)]
+        sess.state["bb_drive"] = nxt
+        if cfg.level <= 0:
+            sess.state["bassboost"] = 300
+    elif sub == "wid":
+        cfg = get_bassboost_config(sess.state)
+        nxt = BASSBOOST_WIDTH_ORDER[(BASSBOOST_WIDTH_ORDER.index(cfg.width) + 1) % len(BASSBOOST_WIDTH_ORDER)]
+        sess.state["bb_width"] = nxt
+        if cfg.level <= 0:
+            sess.state["bassboost"] = 300
+    elif sub == "lim":
+        cfg = get_bassboost_config(sess.state)
+        sess.state["bb_limiter"] = not cfg.limiter
+        if cfg.level <= 0:
+            sess.state["bassboost"] = 300
+    elif sub == "cut":
+        cfg = get_bassboost_config(sess.state)
+        sess.state["bb_cut_highs"] = not cfg.cut_highs
+        if cfg.level <= 0:
+            sess.state["bassboost"] = 300
+    elif sub == "frq" and len(parts) >= 5 and parts[4].isdigit():
+        sess.state["bb_freq"] = max(30, min(250, int(parts[4])))
+        if int(sess.state.get("bassboost") or 0) <= 0:
+            sess.state["bassboost"] = 300
+    elif sub.isdigit():
+        val = int(sub)
+        sess.state["bassboost"] = 0 if val <= 0 else max(100, min(1000, val))
+    sess.view = "bassboost"
+    sess.pending_input = "bassboost"
+
+
 # ── Video Editor Callbacks ────────────────────────────────────────────────────
 
 async def _handle_video_callback(
@@ -738,6 +813,8 @@ async def _handle_video_callback(
                 sess.pending_input = "trim"
             elif target == "bassboost":
                 sess.pending_input = "bassboost"
+            elif target == "bb_freq":
+                sess.pending_input = "bb_freq"
             elif target == "stretch":
                 sess.pending_input = "stretch"
             else:
@@ -793,10 +870,8 @@ async def _handle_video_callback(
                 sess.view = "main"
                 sess.pending_input = None
 
-        elif cmd == "bb" and len(parts) >= 4 and parts[3].isdigit():
-            sess.state["bassboost"] = int(parts[3])
-            sess.view = "main"
-            sess.pending_input = None
+        elif cmd == "bb" and len(parts) >= 4:
+            _apply_bassboost_callback(sess, parts)
 
         elif cmd == "cal" and len(parts) >= 4:
             if parts[3] in CIRCLE_ALIGN_LABELS:
@@ -900,6 +975,7 @@ async def _handle_audio_callback(
             sess.view = target
             pending_map = {
                 "bassboost": "bassboost",
+                "bb_freq": "bb_freq",
                 "trim": "trim",
                 "inp_artist": "artist",
                 "inp_title": "title",
@@ -907,10 +983,8 @@ async def _handle_audio_callback(
             }
             sess.pending_input = pending_map.get(target)
 
-        elif cmd == "bb" and len(parts) >= 4 and parts[3].isdigit():
-            sess.state["bassboost"] = int(parts[3])
-            sess.view = "main"
-            sess.pending_input = None
+        elif cmd == "bb" and len(parts) >= 4:
+            _apply_bassboost_callback(sess, parts)
 
         elif cmd == "mst" and len(parts) >= 4:
             if parts[3] in MASTERING_MAP:

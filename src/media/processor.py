@@ -20,6 +20,7 @@ from .filters import (
     build_circle_graph,
     build_video_scale_filters,
     build_video_transform_list,
+    get_bassboost_config,
 )
 from .outros import OutroManager
 from .preview import make_telegram_thumbnail
@@ -116,7 +117,7 @@ async def render_audio(
     fmt = state.get("format", "audio")
     speed = float(state.get("speed", 1.0))
     speed_pitch = bool(state.get("speed_pitch", False))
-    bassboost = int(state.get("bassboost", 0))
+    bassboost_cfg = get_bassboost_config(state)
     mastering = str(state.get("mastering", "none"))
     slowed = str(state.get("slowed", "none"))
     audio_8d = str(state.get("audio_8d", "none"))
@@ -135,7 +136,7 @@ async def render_audio(
     af_chain = build_audio_effects_chain(
         speed=speed,
         speed_pitch=speed_pitch,
-        bassboost=bassboost,
+        bassboost_cfg=bassboost_cfg,
         mastering=mastering,
         slowed=slowed,
         audio_8d=audio_8d,
@@ -219,7 +220,7 @@ async def render_video(
     sound_mode = str(state.get("sound_mode", "original"))
     replace_audio_raw = state.get("replace_audio_path")
     replace_audio = Path(replace_audio_raw) if replace_audio_raw and Path(replace_audio_raw).exists() else None
-    bassboost = int(state.get("bassboost", 0))
+    bassboost_cfg = get_bassboost_config(state)
     circle_fit = str(state.get("circle_fit", "crop"))
     circle_align = str(state.get("circle_align", "center"))
     circle_bg = str(state.get("circle_bg", "original"))
@@ -240,7 +241,9 @@ async def render_video(
             cmd += ["-t", f"{raw_len:.2f}"]
         cmd += ["-i", str(audio_input)]
         vol = VIDEO_SOUND_VOLUME.get(sound_mode, 1.0)
-        af = build_audio_effects_chain(speed=speed, speed_pitch=speed_pitch, bassboost=bassboost, volume=vol)
+        af = build_audio_effects_chain(
+            speed=speed, speed_pitch=speed_pitch, bassboost_cfg=bassboost_cfg, volume=vol
+        )
         if af:
             cmd += ["-af", ",".join(af)]
         if fmt == "voice":
@@ -332,7 +335,9 @@ async def render_video(
         vol = VIDEO_SOUND_VOLUME.get(sound_mode, 1.0)
         eff_speed = 1.0 if extra_audio_idx is not None else speed
         eff_pitch = False if extra_audio_idx is not None else speed_pitch
-        af = build_audio_effects_chain(speed=eff_speed, speed_pitch=eff_pitch, bassboost=bassboost, volume=vol)
+        af = build_audio_effects_chain(
+            speed=eff_speed, speed_pitch=eff_pitch, bassboost_cfg=bassboost_cfg, volume=vol
+        )
         af.append("aresample=44100,aformat=channel_layouts=stereo")
         fc_parts.append(f"[{a_src}]{','.join(af)}[aout]")
         map_args += ["-map", "[aout]"]

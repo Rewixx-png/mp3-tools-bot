@@ -22,7 +22,16 @@ from src.config import Config
 from src.db import Database, EditorSession, MediaRecord, UserSettings
 from src.handlers.app import BotApp
 from src.handlers.router import handle_update
-from src.media.filters import VIDEO_FILTERS, format_video_stretch, parse_video_stretch
+from src.media.filters import (
+    BASSBOOST_STYLES,
+    VIDEO_FILTERS,
+    apply_bassboost_style,
+    format_bassboost,
+    format_video_stretch,
+    parse_bassboost_freq,
+    parse_bassboost_input,
+    parse_video_stretch,
+)
 from src.media.outros import BUILTIN_OUTROS, OutroManager
 from src.media.preview import generate_video_preview_image
 from src.media.probe import extract_audio_tags_and_cover, parse_time_interval, probe_media
@@ -131,9 +140,12 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             f"video_main_{fmt}",
         )
 
-    for view in ("trim", "speed", "filter", "outro:0", "outro:1", "sound", "sound_wait", "bassboost", "circle_align", "circle_bg", "stretch"):
+    for view in ("trim", "speed", "filter", "outro:0", "outro:1", "sound", "sound_wait", "bassboost", "bb_freq", "circle_align", "circle_bg", "stretch"):
         sess.view = view
         validate_rich_message(render_video_editor_view(sess, dummy_rec, outros), f"video_{view}")
+    apply_bassboost_style(sess.state, "phonk")
+    sess.view = "bassboost"
+    validate_rich_message(render_video_editor_view(sess, dummy_rec, outros), "video_bassboost_active")
     sess.state["video_stretch"] = "ar:2:1"
     sess.view = "stretch"
     validate_rich_message(render_video_editor_view(sess, dummy_rec, outros), "video_stretch_custom")
@@ -151,7 +163,7 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             f"audio_main_{fmt}",
         )
 
-    for view in ("bassboost", "mastering", "slowed", "8d", "speed", "trim", "inp_artist", "inp_title", "inp_cover"):
+    for view in ("bassboost", "bb_freq", "mastering", "slowed", "8d", "speed", "trim", "inp_artist", "inp_title", "inp_cover"):
         asess.view = view
         validate_rich_message(
             render_audio_editor_view(asess, dummy_rec, cover_media="attach://cover"),
@@ -182,6 +194,19 @@ async def test_ui_schemas(outros: OutroManager) -> None:
     for bad in ("abc", "10:1", "x9", "0:1"):
         try:
             parse_video_stretch(bad)
+            raise AssertionError(f"Should have failed: {bad}")
+        except ValueError:
+            pass
+    # Bassboost parser checks
+    assert parse_bassboost_input("450") == (450, None)
+    assert parse_bassboost_input("60hz") == (None, 60)
+    assert parse_bassboost_input("450 60гц") == (450, 60)
+    assert parse_bassboost_input("выкл") == (0, None)
+    assert parse_bassboost_freq("72 Гц") == 72
+    assert format_bassboost({"bassboost": 500, "bb_style": "phonk"}) == "500% Фонк"
+    for bad in ("abc", "50%", "2000", "10hz", "999hz"):
+        try:
+            parse_bassboost_input(bad)
             raise AssertionError(f"Should have failed: {bad}")
         except ValueError:
             pass
@@ -386,6 +411,14 @@ async def test_media_pipelines(tmp: Path, outros: OutroManager) -> None:
     rt_art, rt_tit, rt_cov = extract_audio_tags_and_cover(res_aud.path, tmp / "roundtrip_cover.jpg")
     assert rt_art == "RewiX_X" and rt_tit == "Test Track" and rt_cov and rt_cov.exists()
 
+    # Test all 6 Bassboost styles (including extreme drive/acrusher, lowpass muffled, punch, phonk, sub, clean)
+    for style_spec in BASSBOOST_STYLES:
+        st_bb: dict[str, Any] = {"format": "audio", "bassboost": 800}
+        apply_bassboost_style(st_bb, style_spec.key)
+        st_bb["bassboost"] = 800
+        res_bb = await render_audio(aud_path, tmp / f"out_bb_{style_spec.key}", duration=4.0, state=st_bb)
+        assert res_bb.path.exists() and res_bb.path.stat().st_size > 1000, f"Bassboost {style_spec.key} failed"
+
     # Render audio -> Voice (OGG Opus with 8D + mastering + speed_pitch)
     st_aud_v = {
         "format": "voice", "bassboost": 200, "mastering": "vocal",
@@ -507,11 +540,22 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         sess = await db.get_session(sid)
         assert sess and sess.state["trim_start"] == 1.0 and sess.state["trim_end"] == 2.0 and sess.view == "main"
 
-        # Open bassboost and send custom number 450
+        # Open bassboost, send custom number 450, pick phonk style, tweak knobs & custom freq, return to main
         await handle_update(app, {"update_id": 8, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:view:bassboost", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
         await handle_update(app, {"update_id": 9, "message": {"message_id": 5, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "450"}})
         sess = await db.get_session(sid)
-        assert sess and sess.state["bassboost"] == 450 and sess.view == "main"
+        assert sess and sess.state["bassboost"] == 450 and sess.view == "bassboost"
+        await handle_update(app, {"update_id": 91, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:bb:st:phonk", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 92, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:bb:drv", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 93, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:bb:wid", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 94, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:bb:cut", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 95, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:view:bb_freq", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 96, "message": {"message_id": 55, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "55"}})
+        sess = await db.get_session(sid)
+        assert sess and sess.state["bb_style"] == "phonk" and sess.state["bb_freq"] == 55 and sess.state["bb_drive"] == "extreme" and sess.state["bb_cut_highs"] is True and sess.view == "bassboost"
+        await handle_update(app, {"update_id": 97, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:back", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        sess = await db.get_session(sid)
+        assert sess and sess.view == "main"
 
         # Open stretch, pick preset 16_9, then enter custom ratio 2:1
         await handle_update(app, {"update_id": 10, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:view:stretch", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})

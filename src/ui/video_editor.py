@@ -19,7 +19,6 @@ from typing import Any
 
 from ..db import EditorSession, MediaRecord
 from ..media.filters import (
-    BASSBOOST_PRESETS,
     CIRCLE_ALIGN_LABELS,
     CIRCLE_BG_LABELS,
     CIRCLE_FIT_LABELS,
@@ -34,6 +33,7 @@ from ..media.filters import (
     format_speed_btn,
     format_video_stretch,
 )
+from .bassboost import build_bassboost_freq_submenu, build_bassboost_submenu
 from ..media.outros import OutroManager
 from ..media.probe import format_duration, format_size
 from ..media.processor import estimate_effective_duration
@@ -124,7 +124,9 @@ def render_video_editor_view(
     if view == "sound_wait":
         return _build_sound_wait_submenu(sess)
     if view == "bassboost":
-        return _build_bassboost_submenu(sess)
+        return build_bassboost_submenu(sess, "v")
+    if view == "bb_freq":
+        return build_bassboost_freq_submenu(sess, "v")
     if view == "circle_align":
         return _build_circle_align_submenu(sess)
     if view == "circle_bg":
@@ -227,7 +229,7 @@ def _build_main_video_view(
     if fmt != "gif":
         blocks.append(heading("Звук", size=5))
         snd_label = VIDEO_SOUND_LABELS.get(st.get("sound_mode", "original"), "Оригинал")
-        bb_label = format_bassboost(int(st.get("bassboost", 0)))
+        bb_label = format_bassboost(st)
         blocks.append(
             button_row(
                 [
@@ -433,21 +435,6 @@ def _build_sound_wait_submenu(sess: EditorSession) -> dict[str, Any]:
             button_row([btn("⬅️ Назад", f"v:{sid}:view:sound")]),
         ]
     )
-
-
-def _build_bassboost_submenu(sess: EditorSession) -> dict[str, Any]:
-    sid = sess.sid
-    cur = int(sess.state.get("bassboost", 0))
-    row = [toggle_btn(lbl, f"v:{sid}:bb:{val}", active=(cur == val)) for val, lbl in BASSBOOST_PRESETS]
-    blocks: list[dict[str, Any]] = [
-        heading("💥 Bassboost", size=3),
-        paragraph("Или пришлите число от 100 до 1000."),
-        button_row(row),
-    ]
-    if cur > 0 and cur not in {v for v, _ in BASSBOOST_PRESETS}:
-        blocks.insert(2, kv_table([("Сейчас", f"{cur}%")]))
-    blocks.append(button_row([btn("⬅️ Назад", f"v:{sid}:back")]))
-    return rich_message(blocks)
 
 
 def _build_circle_align_submenu(sess: EditorSession) -> dict[str, Any]:

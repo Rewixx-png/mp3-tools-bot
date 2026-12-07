@@ -4,7 +4,8 @@ Definitions and FFmpeg filtergraph builders for all video & audio presets.
 from __future__ import annotations
 
 import re
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 
 class Preset(NamedTuple):
@@ -64,19 +65,187 @@ def format_speed_btn(speed: float, speed_pitch: bool) -> str:
     return lbl
 
 
-# ── Bassboost Presets ─────────────────────────────────────────────────────────
+# ── Bassboost Styles & Detailed Config ────────────────────────────────────────
+
+@dataclass(frozen=True)
+class BassboostStyle:
+    key: str
+    btn_label: str
+    short_label: str
+    description: str
+    default_freq: int
+    default_drive: str
+    default_width: str
+    default_limiter: bool
+    default_cut_highs: bool
+
+
+@dataclass(frozen=True)
+class BassboostConfig:
+    level: int = 0
+    style: str = "clean"
+    freq: int = 95
+    drive: str = "none"
+    width: str = "normal"
+    limiter: bool = True
+    cut_highs: bool = False
+
+
+BASSBOOST_STYLES: list[BassboostStyle] = [
+    BassboostStyle("clean", "💎 Чистый", "Чистый", "Глубокий бас без хрипа и искажений", 95, "none", "normal", True, False),
+    BassboostStyle("sub", "🔊 Сабвуфер", "Саб", "Тяжёлый низкий саббас 40–65 Гц", 55, "soft", "wide", True, False),
+    BassboostStyle("punch", "🥁 Панч", "Панч", "Плотный ударный кик / 808", 110, "soft", "narrow", True, False),
+    BassboostStyle("phonk", "😈 Фонк", "Фонк", "Перегруженный 808 + чёткие верха", 80, "hard", "normal", True, False),
+    BassboostStyle("muffled", "🚗 Машина", "Машина", "Глухой качающий бас как из закрытой машины", 75, "soft", "wide", True, True),
+    BassboostStyle("earrape", "💀 Перегруз", "Перегруз", "Максимальный клиппинг и мемный перегруз", 100, "extreme", "wide", False, False),
+]
+BASSBOOST_STYLE_MAP: dict[str, BassboostStyle] = {s.key: s for s in BASSBOOST_STYLES}
 
 BASSBOOST_PRESETS: list[tuple[int, str]] = [
     (0, "выкл"),
-    (200, "200%"),
+    (150, "150%"),
     (300, "300%"),
+    (500, "500%"),
     (666, "666%"),
     (1000, "1000%"),
 ]
 
+BASSBOOST_FREQ_PRESETS: list[tuple[int, str]] = [
+    (45, "45 Гц (саб)"),
+    (60, "60 Гц"),
+    (80, "80 Гц (808)"),
+    (100, "100 Гц"),
+    (130, "130 Гц (панч)"),
+    (180, "180 Гц (мидбас)"),
+]
 
-def format_bassboost(level: int) -> str:
-    return "выкл" if not level or level <= 0 else f"{level}%"
+BASSBOOST_DRIVE_ORDER: list[str] = ["none", "soft", "hard", "extreme"]
+BASSBOOST_DRIVE_LABELS: dict[str, str] = {
+    "none": "выкл",
+    "soft": "Мягкий",
+    "hard": "Жёсткий",
+    "extreme": "Экстрим",
+}
+
+BASSBOOST_WIDTH_ORDER: list[str] = ["narrow", "normal", "wide"]
+BASSBOOST_WIDTH_LABELS: dict[str, str] = {
+    "narrow": "Узкий",
+    "normal": "Средний",
+    "wide": "Широкий",
+}
+_BASSBOOST_WIDTH_Q: dict[str, float] = {
+    "narrow": 0.45,
+    "normal": 0.70,
+    "wide": 1.15,
+}
+
+
+def get_bassboost_config(state: dict[str, Any]) -> BassboostConfig:
+    level = int(state.get("bassboost") or 0)
+    if level > 0:
+        level = max(100, min(1000, level))
+    style_key = str(state.get("bb_style") or "clean")
+    spec = BASSBOOST_STYLE_MAP.get(style_key, BASSBOOST_STYLES[0])
+    freq_raw = state.get("bb_freq")
+    freq = max(30, min(250, int(freq_raw))) if freq_raw is not None else spec.default_freq
+    drive = str(state.get("bb_drive") or spec.default_drive)
+    if drive not in BASSBOOST_DRIVE_LABELS:
+        drive = spec.default_drive
+    width = str(state.get("bb_width") or spec.default_width)
+    if width not in BASSBOOST_WIDTH_LABELS:
+        width = spec.default_width
+    limiter = bool(spec.default_limiter if state.get("bb_limiter") is None else state.get("bb_limiter"))
+    cut_highs = bool(spec.default_cut_highs if state.get("bb_cut_highs") is None else state.get("bb_cut_highs"))
+    return BassboostConfig(
+        level=level,
+        style=spec.key,
+        freq=freq,
+        drive=drive,
+        width=width,
+        limiter=limiter,
+        cut_highs=cut_highs,
+    )
+
+
+def apply_bassboost_style(state: dict[str, Any], style_key: str) -> None:
+    spec = BASSBOOST_STYLE_MAP.get(style_key)
+    if not spec:
+        return
+    state["bb_style"] = spec.key
+    state["bb_freq"] = spec.default_freq
+    state["bb_drive"] = spec.default_drive
+    state["bb_width"] = spec.default_width
+    state["bb_limiter"] = spec.default_limiter
+    state["bb_cut_highs"] = spec.default_cut_highs
+    if int(state.get("bassboost") or 0) <= 0:
+        state["bassboost"] = 300
+
+
+def format_bassboost(level_or_state: int | dict[str, Any]) -> str:
+    if isinstance(level_or_state, dict):
+        cfg = get_bassboost_config(level_or_state)
+        if cfg.level <= 0:
+            return "выкл"
+        spec = BASSBOOST_STYLE_MAP.get(cfg.style, BASSBOOST_STYLES[0])
+        return f"{cfg.level}% {spec.short_label}"
+    level = int(level_or_state or 0)
+    return "выкл" if level <= 0 else f"{level}%"
+
+
+def parse_bassboost_input(text: str) -> tuple[int | None, int | None]:
+    """
+    Parse manual text input in Bassboost submenu.
+    Accepts:
+      - "450" or "450%" -> (level=450, freq=None)
+      - "60hz" / "60 гц" -> (level=None, freq=60)
+      - "450 60hz" / "60гц 450%" -> (level=450, freq=60)
+      - "0" / "выкл" / "off" -> (level=0, freq=None)
+    """
+    raw = text.strip().lower()
+    if raw in ("0", "выкл", "нет", "off", "none"):
+        return 0, None
+
+    level: int | None = None
+    freq: int | None = None
+    tokens = re.findall(r"\d+\s*(?:%|hz|гц)?", raw)
+    if not tokens:
+        raise ValueError("Введите силу от 100 до 1000 (например: 450) или частоту (например: 60hz), либо оба значения: 450 60hz.")
+
+    for tok in tokens:
+        m = re.fullmatch(r"(\d+)\s*(%|hz|гц)?", tok.strip())
+        if not m:
+            continue
+        val = int(m.group(1))
+        unit = m.group(2) or ""
+        if unit in ("hz", "гц"):
+            if not (30 <= val <= 250):
+                raise ValueError("Частота должна быть от 30 до 250 Гц (например: 60hz).")
+            freq = val
+        elif unit == "%":
+            if val == 0:
+                level = 0
+            elif 100 <= val <= 1000:
+                level = val
+            else:
+                raise ValueError("Сила бассбуста должна быть от 100 до 1000% (или 0 для выключения).")
+        else:
+            if level is None and (val == 0 or 100 <= val <= 1000):
+                level = val
+            elif freq is None and 30 <= val <= 250:
+                freq = val
+            else:
+                raise ValueError("Введите силу 100–1000% или частоту 30–250 Гц (например: 450 или 60hz).")
+
+    if level is None and freq is None:
+        raise ValueError("Введите силу 100–1000% (например: 450) или частоту 30–250 Гц (например: 60hz).")
+    return level, freq
+
+
+def parse_bassboost_freq(text: str) -> int:
+    clean = re.sub(r"\s*(hz|гц)\s*$", "", text.strip().lower())
+    if not clean.isdigit() or not (30 <= int(clean) <= 250):
+        raise ValueError("Введите частоту от 30 до 250 Гц (например: 65).")
+    return int(clean)
 
 
 # ── Audio Editor Effects ──────────────────────────────────────────────────────
@@ -482,18 +651,91 @@ def _atempo_chain(speed: float) -> list[str]:
     return filters
 
 
-def build_bassboost_filter(level: int) -> str:
-    """Map bassboost percentage (100..1000) to punchy, clean FFmpeg bass filter."""
-    if not level or level <= 0:
+def build_bassboost_filter(
+    level: int = 0,
+    *,
+    cfg: BassboostConfig | None = None,
+) -> str:
+    """
+    Build FFmpeg audio filter chain for Bassboost supporting 6 distinct acoustic styles
+    plus fine-grained frequency, saturation/drive, bandwidth (Q), limiter, and high-cut.
+    """
+    if cfg is None:
+        cfg = get_bassboost_config({"bassboost": level})
+    if not cfg.level or cfg.level <= 0:
         return ""
-    clamped = max(100, min(1000, int(level)))
-    # Smoothly map 100..1000 -> +2.5 dB .. +25 dB
-    gain_db = 2.5 + ((clamped - 100) / 900.0) * 22.5
-    freq = 105 if clamped <= 300 else (92 if clamped <= 700 else 85)
-    parts = [f"bass=g={gain_db:.1f}:f={freq}:w=0.65"]
-    if clamped >= 500:
-        parts.append("acompressor=threshold=-14dB:ratio=5:attack=5:release=60")
-    parts.append("alimiter=limit=0.96")
+
+    clamped = max(100, min(1000, int(cfg.level)))
+    t = (clamped - 100) / 900.0  # 0.0 .. 1.0
+    freq = max(30, min(250, int(cfg.freq)))
+    w = _BASSBOOST_WIDTH_Q.get(cfg.width, 0.70)
+    parts: list[str] = []
+    has_comp = False
+
+    if cfg.style == "sub":
+        gain_db = 5.0 + t * 23.0
+        sub_peak_f = max(32, freq - 10)
+        parts.append("highpass=f=22")
+        parts.append(f"bass=g={gain_db:.1f}:f={freq}:w={w:.2f}")
+        parts.append(f"equalizer=f={sub_peak_f}:t=q:w=1.4:g={2.0 + t * 6.0:.1f}")
+        parts.append("equalizer=f=240:t=q:w=1.2:g=-2.5")
+    elif cfg.style == "punch":
+        gain_db = 4.0 + t * 18.0
+        punch_f = min(220, freq + 15)
+        parts.append("highpass=f=28")
+        parts.append(f"bass=g={gain_db:.1f}:f={freq}:w={w:.2f}")
+        parts.append(f"equalizer=f={punch_f}:t=q:w=1.1:g={3.0 + t * 9.0:.1f}")
+        parts.append("acompressor=threshold=-16dB:ratio=4:attack=3:release=45:makeup=2")
+        has_comp = True
+    elif cfg.style == "phonk":
+        gain_db = 5.5 + t * 22.5
+        harm_f = min(240, max(80, freq * 2))
+        parts.append("highpass=f=24")
+        parts.append(f"bass=g={gain_db:.1f}:f={freq}:w={w:.2f}")
+        parts.append(f"equalizer=f={harm_f}:t=q:w=1.3:g={2.5 + t * 6.0:.1f}")
+        parts.append(f"equalizer=f=3400:t=q:w=1.4:g={1.5 + t * 2.5:.1f}")
+        parts.append("acompressor=threshold=-15dB:ratio=4.5:attack=4:release=50")
+        has_comp = True
+    elif cfg.style == "muffled":
+        gain_db = 6.0 + t * 24.0
+        parts.append("highpass=f=22")
+        parts.append(f"bass=g={gain_db:.1f}:f={freq}:w={w:.2f}")
+        parts.append(f"equalizer=f={max(40, freq)}:t=q:w=1.0:g={2.0 + t * 6.0:.1f}")
+    elif cfg.style == "earrape":
+        gain_db = 8.0 + t * 30.0
+        slam_f = min(250, freq + 40)
+        parts.append(f"bass=g={gain_db:.1f}:f={freq}:w={w:.2f}")
+        parts.append(f"equalizer=f={slam_f}:t=q:w=0.9:g={4.0 + t * 14.0:.1f}")
+        parts.append(f"volume={1.4 + t * 2.2:.2f}")
+    else:  # clean
+        gain_db = 3.5 + t * 18.5
+        parts.append("highpass=f=24")
+        parts.append(f"bass=g={gain_db:.1f}:f={freq}:w={w:.2f}")
+
+    if cfg.cut_highs:
+        lp_freq = max(750, int(1700 - t * 800)) if cfg.style == "muffled" else 1500
+        parts.append(f"lowpass=f={lp_freq}")
+
+    if cfg.drive == "soft":
+        thr = max(0.35, 0.85 - t * 0.30)
+        parts.append(f"asoftclip=type=tanh:threshold={thr:.2f}:output=1.0")
+    elif cfg.drive == "hard":
+        thr = max(0.22, 0.60 - t * 0.30)
+        prm = min(2.8, 1.5 + t * 1.2)
+        parts.append(f"asoftclip=type=atan:threshold={thr:.2f}:param={prm:.2f}:output=1.0")
+    elif cfg.drive == "extreme":
+        thr = max(0.12, 0.35 - t * 0.20)
+        parts.append(f"asoftclip=type=hard:threshold={thr:.2f}:output=1.0")
+        if clamped >= 450:
+            bits = max(4.0, 9.5 - t * 4.5)
+            mix = min(0.45, 0.18 + t * 0.25)
+            parts.append(f"acrusher=level_in=1.2:level_out=0.95:bits={bits:.1f}:mix={mix:.2f}")
+
+    if cfg.limiter:
+        if clamped >= 450 and not has_comp:
+            parts.append("acompressor=threshold=-14dB:ratio=5:attack=5:release=60")
+        parts.append("alimiter=limit=0.96")
+
     return ",".join(parts)
 
 
@@ -502,6 +744,7 @@ def build_audio_effects_chain(
     speed: float = 1.0,
     speed_pitch: bool = False,
     bassboost: int = 0,
+    bassboost_cfg: BassboostConfig | None = None,
     mastering: str = "none",
     slowed: str = "none",
     audio_8d: str = "none",
@@ -518,7 +761,7 @@ def build_audio_effects_chain(
     slw = SLOWED_MAP.get(slowed)
     if slw and slw.ffmpeg_expr:
         chain.append(slw.ffmpeg_expr)
-    bb = build_bassboost_filter(bassboost)
+    bb = build_bassboost_filter(bassboost, cfg=bassboost_cfg)
     if bb:
         chain.append(bb)
     mst = MASTERING_MAP.get(mastering)
