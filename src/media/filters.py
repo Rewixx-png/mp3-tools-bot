@@ -294,6 +294,202 @@ AUDIO_8D_OPTIONS: list[Preset] = [
 ]
 AUDIO_8D_MAP = {p.key: p for p in AUDIO_8D_OPTIONS}
 
+# ── Underwater Audio Effect (clean, dreamy submerged sound) ───────────────────
+
+UNDERWATER_OPTIONS: list[Preset] = [
+    Preset("none", "выкл", ""),
+    Preset(
+        "light",
+        "💧 Лёгкий",
+        "highpass=f=32:p=2,lowpass=f=950:p=2:w=0.707,lowpass=f=1350:p=2:w=0.707,"
+        "equalizer=f=160:t=q:w=1.0:g=2.5,aecho=0.88:0.88:26|48:0.18|0.11,"
+        "volume=1.35,alimiter=limit=0.95",
+    ),
+    Preset(
+        "classic",
+        "🌊 Классика",
+        "highpass=f=32:p=2,lowpass=f=580:p=2:w=0.707,lowpass=f=820:p=2:w=0.707,"
+        "equalizer=f=150:t=q:w=0.9:g=3.2,equalizer=f=340:t=q:w=1.2:g=1.2,"
+        "aecho=0.85:0.86:32|62:0.24|0.16,volume=1.55,alimiter=limit=0.95",
+    ),
+    Preset(
+        "deep",
+        "🫧 Глубокий",
+        "highpass=f=30:p=2,lowpass=f=360:p=2:w=0.707,lowpass=f=520:p=2:w=0.707,"
+        "equalizer=f=120:t=q:w=0.85:g=4.0,"
+        "aecho=0.82:0.85:40|78|118:0.28|0.18|0.11,volume=1.75,alimiter=limit=0.95",
+    ),
+]
+UNDERWATER_MAP = {p.key: p for p in UNDERWATER_OPTIONS}
+UNDERWATER_SHORT_LABELS: dict[str, str] = {
+    "none": "выкл",
+    "light": "Лёгкий",
+    "classic": "Классика",
+    "deep": "Глубокий",
+}
+
+# ── Video / GIF Fade In / Fade Out Helpers ────────────────────────────────────
+
+DEFAULT_FADE_SEC = 2.0
+FADE_STEP_PRESETS: list[float] = [1.0, 2.0, 3.0, 5.0]
+
+
+def format_fade_sec(val: float) -> str:
+    v = round(float(val or 0.0), 1)
+    if v <= 0.0:
+        return "выкл"
+    if abs(v - round(v)) < 1e-4:
+        return f"{int(round(v))} с"
+    return f"{v:g} с"
+
+
+def format_fade_summary(state: dict[str, Any]) -> str:
+    fi = float(state.get("fade_in") or 0.0)
+    fo = float(state.get("fade_out") or 0.0)
+    if fi <= 0 and fo <= 0:
+        return "выкл"
+    if fi > 0 and fo > 0:
+        return f"↑{format_fade_sec(fi)} · ↓{format_fade_sec(fo)}"
+    if fi > 0:
+        return f"Появление {format_fade_sec(fi)}"
+    return f"Растворение {format_fade_sec(fo)}"
+
+
+def clamp_fade_pair(fade_in: float, fade_out: float, max_duration: float) -> tuple[float, float]:
+    """
+    Safety clamp at render time so `fade_in + fade_out <= max_duration`.
+    If both exceed `max_duration`, scales them proportionally (preserving ratio).
+    """
+    dur = max(0.0, float(max_duration))
+    fi = max(0.0, float(fade_in or 0.0))
+    fo = max(0.0, float(fade_out or 0.0))
+    if dur <= 0.05:
+        return 0.0, 0.0
+    if fi + fo <= dur + 1e-4:
+        return min(fi, dur), min(fo, dur)
+    if fi > 0 and fo > 0:
+        scale = dur / (fi + fo)
+        return round(fi * scale, 3), round(fo * scale, 3)
+    return min(fi, dur), min(fo, dur)
+
+
+def validate_single_fade(
+    side: str,
+    requested: float,
+    other_val: float,
+    max_duration: float,
+) -> float:
+    """Validate setting a single side (`in` or `out`) respecting `in + out <= max_duration`."""
+    dur = max(0.0, round(float(max_duration), 2))
+    other = max(0.0, round(float(other_val or 0.0), 2))
+    req = round(float(requested), 1)
+    if req < 0:
+        raise ValueError("Длительность не может быть отрицательной.")
+    if req == 0:
+        return 0.0
+    if req < 0.2:
+        raise ValueError("Минимальная длительность эффекта — 0.2 с (или 0 для выключения).")
+    avail = max(0.0, round(dur - other, 1))
+    side_name = "появления" if side == "in" else "растворения"
+    other_name = "растворение" if side == "in" else "появление"
+    if req > dur + 1e-4:
+        raise ValueError(
+            f"Длительность {side_name} ({format_fade_sec(req)}) больше длины ролика ({format_fade_sec(dur)})."
+        )
+    if req > avail + 1e-4:
+        if avail < 0.2:
+            raise ValueError(
+                f"Нельзя добавить {side_name}: {other_name} уже занимает {format_fade_sec(other)} из {format_fade_sec(dur)}. "
+                f"Сначала уменьшите {other_name} (например, до {format_fade_sec(round(dur / 2, 1))}) или выключите его."
+            )
+        raise ValueError(
+            f"Сумма появления и растворения не может превышать длину ролика ({format_fade_sec(dur)}). "
+            f"Сейчас {other_name} = {format_fade_sec(other)}, максимум для {side_name} — {format_fade_sec(avail)} "
+            f"(или уменьшите {other_name}, например по {format_fade_sec(round(dur / 2, 1))})."
+        )
+    return req
+
+
+def parse_single_fade_input(text: str, side: str, other_val: float, max_duration: float) -> float:
+    raw = text.strip().lower().replace(",", ".")
+    if raw in ("0", "выкл", "нет", "off", "none"):
+        return 0.0
+    clean = re.sub(r"\s*(с|сек|s|sec)\s*$", "", raw)
+    try:
+        val = float(clean)
+    except ValueError as exc:
+        raise ValueError("Введите число в секундах (например: 2, 3.5 или 0 для выключения).") from exc
+    return validate_single_fade(side, val, other_val, max_duration)
+
+
+def parse_combined_fade_input(
+    text: str,
+    cur_in: float,
+    cur_out: float,
+    max_duration: float,
+) -> tuple[float, float]:
+    """
+    Parse text input inside main Fade submenu:
+      - "0" / "выкл" -> (0.0, 0.0)
+      - "2 3" / "2, 3" / "2/3" -> (fade_in=2, fade_out=3)
+      - "вход 4" / "появление 4" / "in 4" -> (4.0, cur_out)
+      - "выход 4" / "растворение 4" / "out 4" -> (cur_in, 4.0)
+      - single number "2" -> sets both to 2s if 2+2 <= dur
+    """
+    raw = text.strip().lower().replace(",", ".")
+    if raw in ("0", "выкл", "нет", "off", "none"):
+        return 0.0, 0.0
+
+    m_in = re.fullmatch(r"(?:вход|появление|in)\s+(\d+(?:\.\d+)?)\s*(?:с|сек|s|sec)?", raw)
+    if m_in:
+        new_in = validate_single_fade("in", float(m_in.group(1)), cur_out, max_duration)
+        return new_in, cur_out
+
+    m_out = re.fullmatch(r"(?:выход|растворение|исчезновение|out)\s+(\d+(?:\.\d+)?)\s*(?:с|сек|s|sec)?", raw)
+    if m_out:
+        new_out = validate_single_fade("out", float(m_out.group(1)), cur_in, max_duration)
+        return cur_in, new_out
+
+    m_pair = re.fullmatch(
+        r"(\d+(?:\.\d+)?)\s*(?:с|сек|s|sec)?\s*[\s/:-]+\s*(\d+(?:\.\d+)?)\s*(?:с|сек|s|sec)?",
+        raw,
+    )
+    if m_pair:
+        fi = round(float(m_pair.group(1)), 1)
+        fo = round(float(m_pair.group(2)), 1)
+        dur = max(0.0, round(float(max_duration), 2))
+        if (0 < fi < 0.2) or (0 < fo < 0.2):
+            raise ValueError("Минимальная длительность эффекта — 0.2 с (или 0 для выключения).")
+        if fi + fo > dur + 1e-4:
+            half = format_fade_sec(round(dur / 2, 1))
+            raise ValueError(
+                f"Сумма {format_fade_sec(fi)} + {format_fade_sec(fo)} = {format_fade_sec(fi + fo)} "
+                f"превышает длину ролика ({format_fade_sec(dur)}). "
+                f"Если нужны оба эффекта — максимум в сумме {format_fade_sec(dur)} (например по {half}), "
+                f"либо оставьте только один эффект до {format_fade_sec(dur)}."
+            )
+        return fi, fo
+
+    m_one = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:с|сек|s|sec)?", raw)
+    if m_one:
+        v = round(float(m_one.group(1)), 1)
+        dur = max(0.0, round(float(max_duration), 2))
+        if 0 < v < 0.2:
+            raise ValueError("Минимальная длительность эффекта — 0.2 с (или 0 для выключения).")
+        if v * 2 > dur + 1e-4:
+            half = format_fade_sec(round(dur / 2, 1))
+            raise ValueError(
+                f"По {format_fade_sec(v)} на появление и растворение ({format_fade_sec(v * 2)}) "
+                f"больше длины ролика ({format_fade_sec(dur)}). "
+                f"Для обоих максимум по {half}, либо задайте один: «вход {v:g}» или «выход {v:g}»."
+            )
+        return v, v
+
+    raise ValueError(
+        "Пришлите два числа (например: 2 3), одно число для обоих (например: 2), "
+        "либо «вход 4» / «выход 5»."
+    )
+
 
 # ── Circle Layout & Video Sound Options ───────────────────────────────────────
 
@@ -745,6 +941,7 @@ def build_audio_effects_chain(
     speed_pitch: bool = False,
     bassboost: int = 0,
     bassboost_cfg: BassboostConfig | None = None,
+    underwater: str = "none",
     mastering: str = "none",
     slowed: str = "none",
     audio_8d: str = "none",
@@ -764,6 +961,9 @@ def build_audio_effects_chain(
     bb = build_bassboost_filter(bassboost, cfg=bassboost_cfg)
     if bb:
         chain.append(bb)
+    uw = UNDERWATER_MAP.get(underwater)
+    if uw and uw.ffmpeg_expr:
+        chain.append(uw.ffmpeg_expr)
     mst = MASTERING_MAP.get(mastering)
     if mst and mst.ffmpeg_expr:
         chain.append(mst.ffmpeg_expr)

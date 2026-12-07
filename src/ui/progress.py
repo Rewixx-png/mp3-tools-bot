@@ -15,8 +15,10 @@ from ..media.filters import (
     CIRCLE_FIT_LABELS,
     MASTERING_MAP,
     SLOWED_MAP,
+    UNDERWATER_SHORT_LABELS,
     VIDEO_FILTER_MAP,
     VIDEO_SOUND_LABELS,
+    format_fade_sec,
     format_speed_btn,
     format_video_stretch,
     get_bassboost_config,
@@ -152,6 +154,12 @@ def summarize_video_effects(state: dict[str, Any], outros: OutroManager) -> list
             vstr = format_video_stretch(state.get("video_stretch"))
             if vstr != "выкл":
                 tags.append(f"Растяжение: {vstr}")
+            fi = float(state.get("fade_in") or 0.0)
+            fo = float(state.get("fade_out") or 0.0)
+            if fi > 0:
+                tags.append(f"Появление {format_fade_sec(fi)}")
+            if fo > 0:
+                tags.append(f"Растворение {format_fade_sec(fo)}")
         outro_slug = state.get("outro")
         if outro_slug and outro_slug != "none":
             tags.append(f"Эффект: {outros.label(outro_slug)}")
@@ -166,6 +174,9 @@ def summarize_video_effects(state: dict[str, Any], outros: OutroManager) -> list
         if bb.level > 0:
             st_lbl = BASSBOOST_STYLE_MAP[bb.style].short_label
             tags.append(f"Bassboost {bb.level}% {st_lbl} ({bb.freq} Гц)")
+        uw = str(state.get("underwater", "none"))
+        if uw != "none" and uw in UNDERWATER_SHORT_LABELS:
+            tags.append(f"Подводный: {UNDERWATER_SHORT_LABELS[uw]}")
 
     return tags
 
@@ -193,6 +204,10 @@ def summarize_audio_effects(state: dict[str, Any]) -> list[str]:
     e8d = str(state.get("audio_8d", "none"))
     if e8d != "none" and e8d in AUDIO_8D_MAP:
         tags.append(f"8D: {AUDIO_8D_MAP[e8d].label}")
+
+    uw = str(state.get("underwater", "none"))
+    if uw != "none" and uw in UNDERWATER_SHORT_LABELS:
+        tags.append(f"Подводный: {UNDERWATER_SHORT_LABELS[uw]}")
 
     spd = float(state.get("speed", 1.0))
     if abs(spd - 1.0) > 1e-4:

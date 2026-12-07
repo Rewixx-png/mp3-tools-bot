@@ -22,10 +22,12 @@ from ..media.filters import (
     SLOWED_MAP,
     SLOWED_OPTIONS,
     SPEED_OPTIONS,
+    UNDERWATER_SHORT_LABELS,
     format_bassboost,
     format_speed_btn,
 )
 from .bassboost import build_bassboost_freq_submenu, build_bassboost_submenu
+from .underwater import build_underwater_submenu
 from ..media.probe import format_audio_meta, format_duration
 from ..rich import (
     btn,
@@ -51,6 +53,7 @@ def default_audio_state(rec: MediaRecord) -> dict[str, Any]:
         "mastering": "none",
         "slowed": "none",
         "audio_8d": "none",
+        "underwater": "none",
         "speed": 1.0,
         "speed_pitch": False,
         "trim_start": None,
@@ -83,6 +86,8 @@ def render_audio_editor_view(
         return _build_slowed_submenu(sess)
     if view == "8d":
         return _build_8d_submenu(sess)
+    if view == "underwater":
+        return build_underwater_submenu(sess, "a")
     if view == "speed":
         return _build_speed_submenu(sess)
     if view == "trim":
@@ -140,6 +145,7 @@ def _build_main_audio_view(
     mst_lbl = MASTERING_MAP.get(st.get("mastering", "none"), MASTERING_OPTIONS[0]).label
     slw_lbl = SLOWED_MAP.get(st.get("slowed", "none"), SLOWED_OPTIONS[0]).label
     e8d_lbl = AUDIO_8D_MAP.get(st.get("audio_8d", "none"), AUDIO_8D_OPTIONS[0]).label
+    uw_lbl = UNDERWATER_SHORT_LABELS.get(str(st.get("underwater", "none")), "выкл")
     spd_lbl = format_speed_btn(float(st.get("speed", 1.0)), bool(st.get("speed_pitch", False)))
 
     blocks.append(heading("Эффекты", size=5))
@@ -162,11 +168,12 @@ def _build_main_audio_view(
     blocks.append(
         button_row(
             [
+                btn(f"🌊 Подводный: {uw_lbl}", f"a:{sid}:view:underwater"),
                 btn(f"⏩ Скорость: {spd_lbl}", f"a:{sid}:view:speed"),
-                btn(f"✂️ Обрезка: {_format_trim_label(st)}", f"a:{sid}:view:trim"),
             ]
         )
     )
+    blocks.append(button_row([btn(f"✂️ Обрезка: {_format_trim_label(st)}", f"a:{sid}:view:trim")]))
 
     # ── Трек (только для формата Аудио) ───────────────────────────────────────
     if fmt == "audio":

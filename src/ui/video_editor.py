@@ -22,7 +22,10 @@ from ..media.filters import (
     CIRCLE_ALIGN_LABELS,
     CIRCLE_BG_LABELS,
     CIRCLE_FIT_LABELS,
+    DEFAULT_FADE_SEC,
+    FADE_STEP_PRESETS,
     SPEED_OPTIONS,
+    UNDERWATER_SHORT_LABELS,
     VIDEO_FILTERS,
     VIDEO_FILTER_MAP,
     VIDEO_SOUND_LABELS,
@@ -30,13 +33,16 @@ from ..media.filters import (
     VIDEO_STRETCH_MULT_PRESETS,
     VIDEO_STRETCH_PRESET_KEYS,
     format_bassboost,
+    format_fade_sec,
+    format_fade_summary,
     format_speed_btn,
     format_video_stretch,
 )
 from .bassboost import build_bassboost_freq_submenu, build_bassboost_submenu
+from .underwater import build_underwater_submenu
 from ..media.outros import OutroManager
 from ..media.probe import format_duration, format_size
-from ..media.processor import estimate_effective_duration
+from ..media.processor import effective_visual_duration, estimate_effective_duration
 from ..rich import (
     btn,
     button_row,
@@ -66,10 +72,14 @@ def default_video_state(kind: str) -> dict[str, Any]:
         "sound_mode": "original",
         "replace_audio_path": None,
         "bassboost": 0,
+        "underwater": "none",
         "circle_fit": "crop",
         "circle_align": "center",
         "circle_bg": "original",
         "video_stretch": "none",
+        "fade_in": 0.0,
+        "fade_out": 0.0,
+        "fade_audio": True,
         "has_spoiler": False,
     }
 
@@ -127,12 +137,20 @@ def render_video_editor_view(
         return build_bassboost_submenu(sess, "v")
     if view == "bb_freq":
         return build_bassboost_freq_submenu(sess, "v")
+    if view == "underwater":
+        return build_underwater_submenu(sess, "v")
     if view == "circle_align":
         return _build_circle_align_submenu(sess)
     if view == "circle_bg":
         return _build_circle_bg_submenu(sess)
     if view == "stretch":
         return _build_stretch_submenu(sess)
+    if view == "fade":
+        return _build_fade_submenu(sess, rec, outros)
+    if view == "fade_in":
+        return _build_fade_side_submenu(sess, rec, outros, "in")
+    if view == "fade_out":
+        return _build_fade_side_submenu(sess, rec, outros, "out")
     return _build_main_video_view(sess, rec, outros, photo_media=photo_media)
 
 
@@ -230,6 +248,7 @@ def _build_main_video_view(
         blocks.append(heading("Звук", size=5))
         snd_label = VIDEO_SOUND_LABELS.get(st.get("sound_mode", "original"), "Оригинал")
         bb_label = format_bassboost(st)
+        uw_label = UNDERWATER_SHORT_LABELS.get(str(st.get("underwater", "none")), "выкл")
         blocks.append(
             button_row(
                 [
@@ -238,6 +257,7 @@ def _build_main_video_view(
                 ]
             )
         )
+        blocks.append(button_row([btn(f"🌊 Подводный эффект: {uw_label}", f"v:{sid}:view:underwater")]))
 
     # ── Формат-специфичная секция ─────────────────────────────────────────────
     eff_dur = estimate_effective_duration(rec.duration, st, is_audio=False)
@@ -278,9 +298,11 @@ def _build_main_video_view(
 
     elif fmt == "video":
         vstr_lbl = format_video_stretch(st.get("video_stretch"))
+        fade_lbl = format_fade_summary(st)
         sp_lbl = "да" if st.get("has_spoiler") else "нет"
         blocks.append(heading("Видео", size=5))
         blocks.append(button_row([btn(f"↔️ Растяжение: {vstr_lbl}", f"v:{sid}:view:stretch")]))
+        blocks.append(button_row([btn(f"🌓 Появление / Растворение: {fade_lbl}", f"v:{sid}:view:fade")]))
         blocks.append(button_row([btn(f"🙈 Под спойлером: {sp_lbl}", f"v:{sid}:spoil")]))
         blocks.append(button_row([btn("👁 Превью", f"v:{sid}:prev")]))
         blocks.append(button_row([btn("✅ Создать: 🎬 Видео", f"v:{sid}:go", style="success")]))
@@ -294,8 +316,10 @@ def _build_main_video_view(
                 )
             )
         vstr_lbl = format_video_stretch(st.get("video_stretch"))
+        fade_lbl = format_fade_summary(st)
         blocks.append(heading("GIF", size=5))
         blocks.append(button_row([btn(f"↔️ Растяжение: {vstr_lbl}", f"v:{sid}:view:stretch")]))
+        blocks.append(button_row([btn(f"🌓 Появление / Растворение: {fade_lbl}", f"v:{sid}:view:fade")]))
         blocks.append(button_row([btn("👁 Превью", f"v:{sid}:prev")]))
         blocks.append(button_row([btn("✅ Создать: 🎞 GIF", f"v:{sid}:go", style="success")]))
 
@@ -542,4 +566,158 @@ def _build_stretch_submenu(sess: EditorSession) -> dict[str, Any]:
         )
     )
     blocks.append(button_row([btn("⬅️ Назад", f"v:{sid}:back")]))
+    return rich_message(blocks)
+
+
+def _build_fade_submenu(
+    sess: EditorSession,
+    rec: MediaRecord,
+    outros: OutroManager,
+) -> dict[str, Any]:
+    sid = sess.sid
+    st = sess.state
+    fmt = st.get("format", "video")
+    eff_dur = effective_visual_duration(rec.duration, st, outros)
+    fi = float(st.get("fade_in") or 0.0)
+    fo = float(st.get("fade_out") or 0.0)
+    remaining = max(0.0, round(eff_dur - fi - fo, 1))
+    both_def = min(DEFAULT_FADE_SEC, max(0.2, round(eff_dur / 2.0, 1)))
+
+    blocks: list[dict[str, Any]] = [
+        heading("🌓 Появление и растворение", size=3),
+        kv_table(
+            [
+                ("⏱ Длина ролика", f"{format_duration(eff_dur)} ({format_fade_sec(eff_dur)})"),
+                ("🌅 Появление", format_fade_sec(fi)),
+                ("🌃 Растворение", format_fade_sec(fo)),
+                ("📏 Свободно", format_fade_sec(remaining)),
+            ]
+        ),
+        paragraph(
+            [
+                "Плавное появление с чёрного экрана и затухание в чёрный (по умолчанию ",
+                code("2 с"),
+                "). Сумма не может превышать длину ролика. Можно прислать вручную: ",
+                code("2 3"),
+                ", ",
+                code("вход 4"),
+                " или ",
+                code("выход 5"),
+                ".",
+            ]
+        ),
+    ]
+    if fi + fo > eff_dur + 1e-4:
+        blocks.append(
+            paragraph(
+                f"⚠️ Сумма ({format_fade_sec(fi + fo)}) больше текущей длины ролика ({format_fade_sec(eff_dur)}): "
+                "при рендере эффекты будут пропорционально сжаты."
+            )
+        )
+
+    blocks.append(heading("Быстрое включение", size=5))
+    in_btn_lbl = f"🌅 Появление ({format_fade_sec(fi)})" if fi > 0 else "🌅 Появление (2 с)"
+    out_btn_lbl = f"🌃 Растворение ({format_fade_sec(fo)})" if fo > 0 else "🌃 Растворение (2 с)"
+    blocks.append(
+        button_row(
+            [
+                toggle_btn(in_btn_lbl, f"v:{sid}:fade:tin", active=(fi > 0)),
+                toggle_btn(out_btn_lbl, f"v:{sid}:fade:tout", active=(fo > 0)),
+            ]
+        )
+    )
+    quick_row = [btn(f"🌓 Оба по {format_fade_sec(both_def)}", f"v:{sid}:fade:both")]
+    if fi > 0 or fo > 0:
+        quick_row.append(btn("✖️ Выключить", f"v:{sid}:fade:off", style="danger"))
+    blocks.append(button_row(quick_row))
+
+    blocks.append(heading("Настроить длительность", size=5))
+    blocks.append(
+        button_row(
+            [
+                btn(f"⏱ Появление: {format_fade_sec(fi)}", f"v:{sid}:view:fade_in"),
+                btn(f"⏱ Растворение: {format_fade_sec(fo)}", f"v:{sid}:view:fade_out"),
+            ]
+        )
+    )
+    if fmt == "video":
+        fa = bool(st.get("fade_audio", True))
+        blocks.append(
+            button_row(
+                [toggle_btn(f"🔊 Плавный звук: {'вкл' if fa else 'выкл'}", f"v:{sid}:fade:aud", active=fa)]
+            )
+        )
+
+    blocks.append(button_row([btn("⬅️ Назад", f"v:{sid}:back")]))
+    return rich_message(blocks)
+
+
+def _build_fade_side_submenu(
+    sess: EditorSession,
+    rec: MediaRecord,
+    outros: OutroManager,
+    side: str,
+) -> dict[str, Any]:
+    sid = sess.sid
+    st = sess.state
+    eff_dur = effective_visual_duration(rec.duration, st, outros)
+    cur = float(st.get("fade_in" if side == "in" else "fade_out") or 0.0)
+    other = float(st.get("fade_out" if side == "in" else "fade_in") or 0.0)
+    max_avail = max(0.0, round(eff_dur - other, 1))
+    title = "🌅 Длительность появления" if side == "in" else "🌃 Длительность растворения"
+
+    blocks: list[dict[str, Any]] = [
+        heading(title, size=3),
+        kv_table(
+            [
+                ("⏱ Длина ролика", format_fade_sec(eff_dur)),
+                ("📏 Доступно макс.", format_fade_sec(max_avail)),
+                ("Сейчас", format_fade_sec(cur)),
+            ]
+        ),
+    ]
+
+    if max_avail < 0.2:
+        half = format_fade_sec(round(eff_dur / 2.0, 1))
+        other_name = "растворение" if side == "in" else "появление"
+        blocks.append(
+            paragraph(
+                f"Свободного времени нет — {other_name} уже занимает весь ролик. "
+                f"Сначала уменьшите {other_name} (например, до {half}) или выключите его."
+            )
+        )
+        if cur > 0:
+            blocks.append(button_row([btn("✖️ Выключить", f"v:{sid}:fade:s:{side}:0", style="danger")]))
+    else:
+        blocks.append(
+            paragraph(
+                [
+                    "Выберите время или пришлите число в секундах (от ",
+                    code("0.2"),
+                    " до ",
+                    code(f"{max_avail:g}"),
+                    ", ",
+                    code("0"),
+                    " — выкл).",
+                ]
+            )
+        )
+        opts: list[tuple[float, str]] = [(0.0, "выкл")]
+        for sec in FADE_STEP_PRESETS:
+            if sec <= max_avail + 1e-4:
+                opts.append((sec, format_fade_sec(sec)))
+        if max_avail >= 0.5 and all(abs(max_avail - v) > 0.05 for v, _ in opts):
+            opts.append((max_avail, f"Макс ({format_fade_sec(max_avail)})"))
+        for i in range(0, len(opts), 3):
+            chunk = opts[i : i + 3]
+            blocks.append(
+                button_row(
+                    [
+                        toggle_btn(lbl, f"v:{sid}:fade:s:{side}:{val:g}", active=(abs(cur - val) < 0.05))
+                        for val, lbl in chunk
+                    ]
+                )
+            )
+
+    blocks.append(button_row([btn("⬅️ Назад", f"v:{sid}:view:fade")]))
     return rich_message(blocks)

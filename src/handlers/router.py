@@ -23,22 +23,29 @@ from ..media.filters import (
     CIRCLE_ALIGN_LABELS,
     CIRCLE_BG_LABELS,
     CIRCLE_FIT_LABELS,
+    DEFAULT_FADE_SEC,
     MASTERING_MAP,
     SLOWED_MAP,
+    UNDERWATER_MAP,
     VIDEO_FILTER_MAP,
     VIDEO_SOUND_LABELS,
     apply_bassboost_style,
+    format_fade_sec,
     get_bassboost_config,
     is_valid_video_stretch,
     parse_bassboost_freq,
     parse_bassboost_input,
+    parse_combined_fade_input,
+    parse_single_fade_input,
     parse_video_stretch,
+    validate_single_fade,
 )
 from ..media.probe import (
     extract_audio_tags_and_cover,
     parse_time_interval,
     probe_media,
 )
+from ..media.processor import effective_visual_duration
 from ..rich import extract_first_photo_file_id
 from ..tg_api import UploadFile
 from ..ui.menus import (
@@ -448,6 +455,42 @@ async def _handle_session_pending_input(
         await app.render_video_session(sess, rec)
         return True
 
+    if pending == "fade":
+        eff_dur = effective_visual_duration(rec.duration, sess.state, app.outros)
+        try:
+            new_in, new_out = parse_combined_fade_input(
+                text,
+                float(sess.state.get("fade_in") or 0.0),
+                float(sess.state.get("fade_out") or 0.0),
+                eff_dur,
+            )
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
+            return True
+        sess.state["fade_in"] = new_in
+        sess.state["fade_out"] = new_out
+        sess.view = "fade"
+        sess.pending_input = "fade"
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        await app.render_video_session(sess, rec)
+        return True
+
+    if pending in ("fade_in", "fade_out"):
+        side = "in" if pending == "fade_in" else "out"
+        other = float(sess.state.get("fade_out" if side == "in" else "fade_in") or 0.0)
+        eff_dur = effective_visual_duration(rec.duration, sess.state, app.outros)
+        try:
+            val = parse_single_fade_input(text, side, other, eff_dur)
+        except ValueError as exc:
+            await app.api.send_message(chat_id, f"⚠️ {exc}")
+            return True
+        sess.state["fade_in" if side == "in" else "fade_out"] = val
+        sess.view = "fade"
+        sess.pending_input = "fade"
+        await app.api.delete_message(chat_id, int(msg["message_id"]))
+        await app.render_video_session(sess, rec)
+        return True
+
     if pending in ("artist", "title"):
         sess.state[pending] = text[:120]
         sess.view = "main"
@@ -817,6 +860,66 @@ async def _handle_video_callback(
             await app.run_video_export(sess, rec, preview_only=True)
             return
 
+        if cmd == "fade" and len(parts) >= 4:
+            eff_dur = effective_visual_duration(rec.duration, sess.state, app.outros)
+            fi = float(sess.state.get("fade_in") or 0.0)
+            fo = float(sess.state.get("fade_out") or 0.0)
+            sub = parts[3]
+            if sub == "off":
+                sess.state["fade_in"] = 0.0
+                sess.state["fade_out"] = 0.0
+            elif sub == "aud":
+                sess.state["fade_audio"] = not bool(sess.state.get("fade_audio", True))
+            elif sub == "both":
+                val = min(DEFAULT_FADE_SEC, max(0.2, round(eff_dur / 2.0, 1)))
+                sess.state["fade_in"] = val
+                sess.state["fade_out"] = val
+            elif sub == "tin":
+                if fi > 0:
+                    sess.state["fade_in"] = 0.0
+                else:
+                    avail = max(0.0, round(eff_dur - fo, 1))
+                    if avail < 0.2:
+                        half = format_fade_sec(round(eff_dur / 2.0, 1))
+                        await app.api.answer_callback_query(
+                            cb_id,
+                            f"Нет места: растворение уже {format_fade_sec(fo)} из {format_fade_sec(eff_dur)}. "
+                            f"Уменьшите растворение (например до {half}).",
+                            show_alert=True,
+                        )
+                        return
+                    sess.state["fade_in"] = min(DEFAULT_FADE_SEC, avail)
+            elif sub == "tout":
+                if fo > 0:
+                    sess.state["fade_out"] = 0.0
+                else:
+                    avail = max(0.0, round(eff_dur - fi, 1))
+                    if avail < 0.2:
+                        half = format_fade_sec(round(eff_dur / 2.0, 1))
+                        await app.api.answer_callback_query(
+                            cb_id,
+                            f"Нет места: появление уже {format_fade_sec(fi)} из {format_fade_sec(eff_dur)}. "
+                            f"Уменьшите появление (например до {half}).",
+                            show_alert=True,
+                        )
+                        return
+                    sess.state["fade_out"] = min(DEFAULT_FADE_SEC, avail)
+            elif sub == "s" and len(parts) >= 6 and parts[4] in ("in", "out"):
+                side = parts[4]
+                other = fo if side == "in" else fi
+                try:
+                    req = float(parts[5])
+                    validated = validate_single_fade(side, req, other, eff_dur)
+                except ValueError as exc:
+                    await app.api.answer_callback_query(cb_id, str(exc)[:195], show_alert=True)
+                    return
+                sess.state["fade_in" if side == "in" else "fade_out"] = validated
+            sess.view = "fade"
+            sess.pending_input = "fade"
+            await app.api.answer_callback_query(cb_id)
+            await app.render_video_session(sess, rec)
+            return
+
         await app.api.answer_callback_query(cb_id)
 
         if cmd == "back":
@@ -852,6 +955,8 @@ async def _handle_video_callback(
                 sess.pending_input = "bb_freq"
             elif target == "stretch":
                 sess.pending_input = "stretch"
+            elif target in ("fade", "fade_in", "fade_out"):
+                sess.pending_input = target
             else:
                 sess.pending_input = None
 
@@ -907,6 +1012,12 @@ async def _handle_video_callback(
 
         elif cmd == "bb" and len(parts) >= 4:
             _apply_bassboost_callback(sess, parts)
+
+        elif cmd == "uw" and len(parts) >= 4:
+            if parts[3] in UNDERWATER_MAP:
+                sess.state["underwater"] = parts[3]
+            sess.view = "main"
+            sess.pending_input = None
 
         elif cmd == "cal" and len(parts) >= 4:
             if parts[3] in CIRCLE_ALIGN_LABELS:
@@ -1034,6 +1145,11 @@ async def _handle_audio_callback(
         elif cmd == "8d" and len(parts) >= 4:
             if parts[3] in AUDIO_8D_MAP:
                 sess.state["audio_8d"] = parts[3]
+            sess.view = "main"
+
+        elif cmd == "uw" and len(parts) >= 4:
+            if parts[3] in UNDERWATER_MAP:
+                sess.state["underwater"] = parts[3]
             sess.view = "main"
 
         elif cmd == "spd" and len(parts) >= 4:

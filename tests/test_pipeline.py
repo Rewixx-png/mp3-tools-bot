@@ -24,12 +24,16 @@ from src.handlers.app import BotApp
 from src.handlers.router import handle_update
 from src.media.filters import (
     BASSBOOST_STYLES,
+    UNDERWATER_OPTIONS,
     VIDEO_FILTERS,
     apply_bassboost_style,
+    clamp_fade_pair,
     format_bassboost,
     format_video_stretch,
     parse_bassboost_freq,
     parse_bassboost_input,
+    parse_combined_fade_input,
+    parse_single_fade_input,
     parse_video_stretch,
 )
 from src.media.outros import BUILTIN_OUTROS, OutroManager
@@ -141,7 +145,11 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             f"video_main_{fmt}",
         )
 
-    for view in ("trim", "speed", "filter", "outro:0", "outro:1", "sound", "sound_wait", "bassboost", "bb_freq", "circle_align", "circle_bg", "stretch"):
+    for view in (
+        "trim", "speed", "filter", "outro:0", "outro:1", "sound", "sound_wait",
+        "bassboost", "bb_freq", "underwater", "circle_align", "circle_bg", "stretch",
+        "fade", "fade_in", "fade_out",
+    ):
         sess.view = view
         validate_rich_message(render_video_editor_view(sess, dummy_rec, outros), f"video_{view}")
     apply_bassboost_style(sess.state, "phonk")
@@ -164,7 +172,7 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             f"audio_main_{fmt}",
         )
 
-    for view in ("bassboost", "bb_freq", "mastering", "slowed", "8d", "speed", "trim", "inp_artist", "inp_title", "inp_cover"):
+    for view in ("bassboost", "bb_freq", "underwater", "mastering", "slowed", "8d", "speed", "trim", "inp_artist", "inp_title", "inp_cover"):
         asess.view = view
         validate_rich_message(
             render_audio_editor_view(asess, dummy_rec, cover_media="attach://cover"),
@@ -211,6 +219,27 @@ async def test_ui_schemas(outros: OutroManager) -> None:
             raise AssertionError(f"Should have failed: {bad}")
         except ValueError:
             pass
+    # Fade duration validation (10s video rules)
+    assert parse_single_fade_input("10", "in", 0.0, 10.0) == 10.0
+    assert parse_single_fade_input("10", "out", 0.0, 10.0) == 10.0
+    assert parse_combined_fade_input("5 5", 0.0, 0.0, 10.0) == (5.0, 5.0)
+    assert parse_combined_fade_input("2 3", 0.0, 0.0, 10.0) == (2.0, 3.0)
+    assert parse_combined_fade_input("вход 10", 0.0, 0.0, 10.0) == (10.0, 0.0)
+    assert parse_combined_fade_input("выход 10", 0.0, 0.0, 10.0) == (0.0, 10.0)
+    assert clamp_fade_pair(8.0, 8.0, 10.0) == (5.0, 5.0)
+    for bad_fn in (
+        lambda: parse_combined_fade_input("10 10", 0.0, 0.0, 10.0),
+        lambda: parse_single_fade_input("10", "out", 10.0, 10.0),
+        lambda: parse_single_fade_input("2", "out", 10.0, 10.0),
+        lambda: parse_single_fade_input("11", "in", 0.0, 10.0),
+        lambda: parse_combined_fade_input("6", 0.0, 0.0, 10.0),
+    ):
+        try:
+            bad_fn()
+            raise AssertionError("Fade validation should have rejected invalid sum")
+        except ValueError:
+            pass
+
     # Progress card UI schema validation
     assert "50%" in render_progress_bar(50.0)
     validate_rich_message(
@@ -448,6 +477,44 @@ async def test_media_pipelines(tmp: Path, outros: OutroManager) -> None:
         res_bb = await render_audio(aud_path, tmp / f"out_bb_{style_spec.key}", duration=4.0, state=st_bb)
         assert res_bb.path.exists() and res_bb.path.stat().st_size > 1000, f"Bassboost {style_spec.key} failed"
 
+    # Test all 3 Underwater presets (audio MP3, stereo voice, video + fade in/out, GIF + fade in/out, circle)
+    for uw in UNDERWATER_OPTIONS:
+        if uw.key == "none":
+            continue
+        res_uw = await render_audio(
+            aud_path, tmp / f"out_uw_{uw.key}", duration=4.0,
+            state={"format": "audio", "underwater": uw.key},
+        )
+        assert res_uw.path.exists() and res_uw.path.stat().st_size > 1000, f"Underwater {uw.key} failed"
+
+    res_uw_v = await render_audio(
+        aud_path, tmp / "out_uw_voice", duration=4.0,
+        state={"format": "voice", "underwater": "classic"},
+    )
+    assert (await probe_media(res_uw_v.path)).codec == "OPUS"
+
+    st_v_fade = default_video_state("video")
+    st_v_fade.update({
+        "format": "video", "underwater": "classic",
+        "fade_in": 1.0, "fade_out": 1.0, "fade_audio": True,
+    })
+    res_v_fade = await render_video(
+        vid_path, tmp / "out_video_fade_uw", duration=vpr.duration, has_audio=True, state=st_v_fade, outros=outros
+    )
+    vf_pr = await probe_media(res_v_fade.path)
+    assert vf_pr.has_video and vf_pr.has_audio and res_v_fade.thumbnail_path and res_v_fade.thumbnail_path.exists()
+    # Verify thumbnail wasn't taken from the pitch-black frame at t=0
+    th_im = Image.open(res_v_fade.thumbnail_path).convert("RGB")
+    th_bright = sum(th_im.getpixel((th_im.width // 2, th_im.height // 2)))
+    assert th_bright > 30, f"Expected non-black thumbnail for faded video, got brightness {th_bright}"
+
+    st_gif_fade = default_video_state("video")
+    st_gif_fade.update({"format": "gif", "fade_in": 1.0, "fade_out": 1.0})
+    res_gif_fade = await render_video(
+        vid_path, tmp / "out_gif_fade", duration=vpr.duration, has_audio=True, state=st_gif_fade, outros=outros
+    )
+    assert (await probe_media(res_gif_fade.path)).has_video
+
     # Render audio -> Voice (OGG Opus with 8D + mastering + speed_pitch)
     st_aud_v = {
         "format": "voice", "bassboost": 200, "mastering": "vocal",
@@ -604,6 +671,13 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         await handle_update(app, {"update_id": 13, "message": {"message_id": 6, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "2:1"}})
         sess = await db.get_session(sid)
         assert sess and sess.state["video_stretch"] == "ar:2:1" and sess.view == "main" and sess.preview_sig != sig_16_9
+
+        # Test underwater + fade callbacks and strict duration validation on 3s clip (trimmed to 1s -> 0:01-0:02)
+        await handle_update(app, {"update_id": 131, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:uw:classic", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        await handle_update(app, {"update_id": 132, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:fade:both", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
+        sess = await db.get_session(sid)
+        assert sess and sess.state["underwater"] == "classic" and sess.state["fade_in"] > 0 and sess.state["fade_out"] > 0
+        await handle_update(app, {"update_id": 133, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:back", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
 
         # Export video via router (`go`) and confirm live progress card + sendVideo executed cleanly
         await handle_update(app, {"update_id": 135, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:go", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})

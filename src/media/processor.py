@@ -21,6 +21,7 @@ from .filters import (
     build_circle_graph,
     build_video_scale_filters,
     build_video_transform_list,
+    clamp_fade_pair,
     get_bassboost_config,
 )
 from .outros import OutroManager
@@ -274,6 +275,7 @@ async def render_audio(
     speed = float(state.get("speed", 1.0))
     speed_pitch = bool(state.get("speed_pitch", False))
     bassboost_cfg = get_bassboost_config(state)
+    underwater = str(state.get("underwater", "none"))
     mastering = str(state.get("mastering", "none"))
     slowed = str(state.get("slowed", "none"))
     audio_8d = str(state.get("audio_8d", "none"))
@@ -294,6 +296,7 @@ async def render_audio(
         speed=speed,
         speed_pitch=speed_pitch,
         bassboost_cfg=bassboost_cfg,
+        underwater=underwater,
         mastering=mastering,
         slowed=slowed,
         audio_8d=audio_8d,
@@ -303,8 +306,8 @@ async def render_audio(
 
     if fmt == "voice":
         out_path = work_dir / "voice.ogg"
-        # Preserve stereo if 8D or slowed+reverb is active; otherwise mono/stereo 48kHz Opus
-        channels = "2" if (audio_8d != "none" or slowed != "none") else "1"
+        # Preserve stereo if 8D, slowed+reverb, or underwater is active; otherwise mono 48kHz Opus
+        channels = "2" if (audio_8d != "none" or slowed != "none" or underwater != "none") else "1"
         cmd += [
             "-vn",
             "-c:a", "libopus",
@@ -405,10 +408,14 @@ async def render_video(
     replace_audio_raw = state.get("replace_audio_path")
     replace_audio = Path(replace_audio_raw) if replace_audio_raw and Path(replace_audio_raw).exists() else None
     bassboost_cfg = get_bassboost_config(state)
+    underwater = str(state.get("underwater", "none"))
     circle_fit = str(state.get("circle_fit", "crop"))
     circle_align = str(state.get("circle_align", "center"))
     circle_bg = str(state.get("circle_bg", "original"))
     video_stretch = str(state.get("video_stretch", "none"))
+    fade_in_raw = float(state.get("fade_in") or 0.0)
+    fade_out_raw = float(state.get("fade_out") or 0.0)
+    fade_audio = bool(state.get("fade_audio", True))
     trim_start = state.get("trim_start")
     trim_end = state.get("trim_end")
 
@@ -426,7 +433,7 @@ async def render_video(
         cmd += ["-i", str(audio_input)]
         vol = VIDEO_SOUND_VOLUME.get(sound_mode, 1.0)
         af = build_audio_effects_chain(
-            speed=speed, speed_pitch=speed_pitch, bassboost_cfg=bassboost_cfg, volume=vol
+            speed=speed, speed_pitch=speed_pitch, bassboost_cfg=bassboost_cfg, underwater=underwater, volume=vol
         )
         if af:
             cmd += ["-af", ",".join(af)]
@@ -492,11 +499,23 @@ async def render_video(
         inputs += ["-stream_loop", "-1", "-i", str(replace_audio)]
         extra_audio_idx = 1
 
+    raw_est = raw_len if raw_len is not None else max(0.5, duration - ss)
+    expected_main_dur = max(0.5, raw_est / max(0.25, speed))
+    if max_out is not None:
+        expected_main_dur = min(expected_main_dur, max_out)
+
+    fade_in, fade_out = (0.0, 0.0)
+    if fmt in ("video", "gif"):
+        fade_in, fade_out = clamp_fade_pair(fade_in_raw, fade_out_raw, expected_main_dur)
+    has_fade = fade_in > 0.0 or fade_out > 0.0
+
     # Video filtergraph
     fc_parts: list[str] = []
     v_steps = build_video_transform_list(rotation, mirror, vfilter)
     if abs(speed - 1.0) > 1e-4:
-        v_steps.append(f"setpts=PTS/{speed:.4f}")
+        v_steps.append(f"setpts=(PTS-STARTPTS)/{speed:.4f}")
+    elif has_fade:
+        v_steps.append("setpts=PTS-STARTPTS")
 
     if fmt == "circle":
         if v_steps:
@@ -517,10 +536,20 @@ async def render_video(
         fc_parts.append("[v_sq]fps=30,format=yuv420p[vout]")
     elif fmt == "gif":
         v_steps.extend(build_video_scale_filters(video_stretch, max_dim=720, ensure_even=True))
+        if fade_in > 0.0:
+            v_steps.append(f"fade=t=in:st=0:d={fade_in:.3f}:color=black")
+        if fade_out > 0.0:
+            fo_st = max(0.0, expected_main_dur - fade_out)
+            v_steps.append(f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:color=black")
         v_steps.append("fps=24,format=yuv420p")
         fc_parts.append(f"[0:v]{','.join(v_steps)}[vout]")
     else:  # video
         v_steps.extend(build_video_scale_filters(video_stretch, max_dim=1280, ensure_even=True))
+        if fade_in > 0.0:
+            v_steps.append(f"fade=t=in:st=0:d={fade_in:.3f}:color=black")
+        if fade_out > 0.0:
+            fo_st = max(0.0, expected_main_dur - fade_out)
+            v_steps.append(f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:color=black")
         if outro_spec is not None:
             v_steps.append("fps=30")
         v_steps.append("format=yuv420p")
@@ -537,8 +566,19 @@ async def render_video(
         eff_speed = 1.0 if extra_audio_idx is not None else speed
         eff_pitch = False if extra_audio_idx is not None else speed_pitch
         af = build_audio_effects_chain(
-            speed=eff_speed, speed_pitch=eff_pitch, bassboost_cfg=bassboost_cfg, volume=vol
+            speed=eff_speed,
+            speed_pitch=eff_pitch,
+            bassboost_cfg=bassboost_cfg,
+            underwater=underwater,
+            volume=vol,
         )
+        if fmt == "video" and has_fade and fade_audio:
+            af.append("asetpts=PTS-STARTPTS")
+            if fade_in > 0.0:
+                af.append(f"afade=t=in:st=0:d={fade_in:.3f}:curve=qsin")
+            if fade_out > 0.0:
+                fo_st = max(0.0, expected_main_dur - fade_out)
+                af.append(f"afade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:curve=qsin")
         af.append("aresample=44100,aformat=channel_layouts=stereo")
         fc_parts.append(f"[{a_src}]{','.join(af)}[aout]")
         map_args += ["-map", "[aout]"]
@@ -565,11 +605,6 @@ async def render_video(
         "-movflags", "+faststart",
         str(main_out),
     ]
-    raw_est = raw_len if raw_len is not None else max(0.5, duration - ss)
-    expected_main_dur = max(0.5, raw_est / max(0.25, speed))
-    if max_out is not None:
-        expected_main_dur = min(expected_main_dur, max_out)
-
     if preview_only:
         stage1_label = "👁 Рендер превью (5 сек)"
     elif outro_spec is not None:
@@ -673,9 +708,15 @@ async def render_video(
     pr = await probe_media(final_path)
     thumb_raw = work_dir / "out_thumb_raw.jpg"
     thumb_path: Path | None = None
+    thumb_seek = 0.1
+    if fade_in > 0.0 and pr.duration > 0.3:
+        if fade_out > 0.0:
+            thumb_seek = max(0.1, min(pr.duration - 0.1, (fade_in + max(fade_in, pr.duration - fade_out)) / 2.0))
+        else:
+            thumb_seek = max(0.1, min(pr.duration * 0.8, fade_in + 0.3))
     try:
         await _run_ffmpeg(
-            ["ffmpeg", "-y", "-ss", "0.1", "-i", str(final_path), "-frames:v", "1", "-q:v", "4", str(thumb_raw)],
+            ["ffmpeg", "-y", "-ss", f"{thumb_seek:.2f}", "-i", str(final_path), "-frames:v", "1", "-q:v", "4", str(thumb_raw)],
             "thumb",
         )
         if thumb_raw.exists():
@@ -706,3 +747,25 @@ def estimate_effective_duration(
         slw = str(state.get("slowed", "none"))
         speed *= SLOWED_SPEED_MULT.get(slw, 1.0)
     return seg / max(0.25, speed)
+
+
+def effective_visual_duration(
+    duration: float,
+    state: dict[str, Any],
+    outros: OutroManager | None = None,
+) -> float:
+    """Exact duration (seconds) of the main visual segment that Fade In / Fade Out applies to."""
+    eff = estimate_effective_duration(duration, state, is_audio=False)
+    fmt = state.get("format", "circle")
+    outro_dur = 0.0
+    if outros is not None:
+        outro_slug = state.get("outro")
+        if outro_slug and outro_slug != "none":
+            spec = outros.get(outro_slug)
+            if spec:
+                outro_dur = spec.duration
+    if fmt == "gif":
+        eff = min(eff, max(1.0, 30.0 - outro_dur))
+    elif fmt == "circle":
+        eff = min(eff, max(1.0, 59.5 - outro_dur))
+    return max(0.5, round(eff, 2))
