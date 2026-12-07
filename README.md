@@ -50,8 +50,12 @@ BOT_API_URL=https://api.telegram.org
 STORAGE_DIR=./data
 MAX_FILES_PER_USER=30
 MAX_DOWNLOAD_MB=20
+MAX_CONCURRENT_RENDERS=3
+SESSION_TTL_HOURS=72
 LOG_LEVEL=INFO
 ```
+
+Битрейты, CRF, разрешения, лимиты эффектов, таймауты и размер страниц вынесены в `settings.py` в корне проекта.
 
 Запуск напрямую:
 
@@ -82,15 +86,16 @@ python3 bot.py
 ## Структура
 
 ```text
-bot.py                 точка входа, long polling
-src/config.py          конфигурация из .env
-src/tg_api.py          HTTP-клиент Bot API 10.5 (Rich Messages, multipart)
-src/rich.py            конструктор блоков и кнопок Rich Messages
-src/db.py              SQLite (файлы, сессии редактора, настройки)
-src/handlers/          роутинг апдейтов и обработчики редакторов
-src/media/             ffprobe, фильтры FFmpeg, рендер аудио/видео, превью, концовки
-src/ui/                экраны меню, аудио- и видеоредактора
-tests/test_pipeline.py e2e-проверка фильтров, рендера, БД и роутера
+bot.py                      точка входа, long polling, очистка tmp и старых сессий
+settings.py                 централизованные настройки качества FFmpeg, лимитов, таймаутов и UI
+src/config.py               загрузка .env поверх дефолтов из settings.py
+src/tg_api.py               HTTP-клиент Bot API 10.5 (Rich Messages, multipart, прогресс загрузки)
+src/rich.py                 конструктор блоков и кнопок Rich Messages
+src/db.py                   SQLite (файлы по user_id, сессии редактора, TTL-очистка, настройки)
+src/handlers/               диспетчер (router.py), приём медиа, меню, колбэки редакторов, BotApp
+src/media/                  ffprobe, video_filters/audio_filters, рендер с -progress, превью, концовки
+src/ui/                     экраны меню, аудио-/видеоредактора, Bassboost Studio, подводный эффект, прогресс-карточка
+tests/test_pipeline.py      e2e-проверка схем, фильтров, рендера, БД, утечек и роутера
 ```
 
 ## Тесты

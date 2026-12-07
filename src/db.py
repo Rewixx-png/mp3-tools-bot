@@ -13,6 +13,23 @@ from typing import Any
 
 import aiosqlite
 
+import settings
+
+
+def cleanup_session_temp_files(sid: str, state: dict[str, Any]) -> None:
+    """Safely remove session-owned temporary uploads (`repaud_<sid>_*`, `cover_<sid>_*`)."""
+    prefixes = (f"repaud_{sid}_", f"cover_{sid}_")
+    for key in ("replace_audio_path", "cover_path"):
+        raw = state.get(key)
+        if not raw:
+            continue
+        p = Path(str(raw))
+        if p.name.startswith(prefixes):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
 
 @dataclass
 class UserSettings:
@@ -274,6 +291,14 @@ class Database:
         ) as cur:
             rows = await cur.fetchall()
         for r in rows:
+            async with self.conn.execute(
+                "SELECT sid, state_json FROM editor_sessions WHERE file_id = ?", (r["id"],)
+            ) as scur:
+                for srow in await scur.fetchall():
+                    try:
+                        cleanup_session_temp_files(srow["sid"], json.loads(srow["state_json"]))
+                    except Exception:
+                        pass
             for p_raw in (r["local_path"], r["cover_path"]):
                 if p_raw:
                     try:
@@ -315,7 +340,7 @@ class Database:
         return self._row_to_media(row) if row else None
 
     async def list_user_files(
-        self, user_id: int, *, offset: int = 0, limit: int = 8
+        self, user_id: int, *, offset: int = 0, limit: int = settings.FILES_PAGE_SIZE
     ) -> tuple[list[MediaRecord], int]:
         async with self.conn.execute(
             "SELECT COUNT(*) AS cnt FROM media_files WHERE user_id = ?", (user_id,)
@@ -426,5 +451,24 @@ class Database:
         await self.conn.commit()
 
     async def delete_session(self, sid: str) -> None:
+        sess = await self.get_session(sid)
+        if sess is not None:
+            cleanup_session_temp_files(sess.sid, sess.state)
         await self.conn.execute("DELETE FROM editor_sessions WHERE sid = ?", (sid,))
         await self.conn.commit()
+
+    async def cleanup_stale_sessions(self, ttl_hours: int = settings.DEFAULT_SESSION_TTL_HOURS) -> int:
+        cutoff = time.time() - max(1, int(ttl_hours)) * 3600.0
+        async with self.conn.execute(
+            "SELECT sid, state_json FROM editor_sessions WHERE updated_at < ?", (cutoff,)
+        ) as cur:
+            rows = await cur.fetchall()
+        for r in rows:
+            try:
+                cleanup_session_temp_files(r["sid"], json.loads(r["state_json"]))
+            except Exception:
+                pass
+        if rows:
+            await self.conn.execute("DELETE FROM editor_sessions WHERE updated_at < ?", (cutoff,))
+            await self.conn.commit()
+        return len(rows)

@@ -704,9 +704,40 @@ async def test_db_and_router(tmp: Path, outros: OutroManager) -> None:
         await handle_update(app, {"update_id": 135, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:go", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
         assert any(name == "sendVideo" for name, _ in mock_api.calls), "Expected sendVideo call on export"
 
-        # Close editor
+        # Close editor and verify lock + session temp file cleanup
+        fake_repaud = cfg.files_dir / "42" / f"repaud_{sid}_abc123.mp3"
+        fake_repaud.parent.mkdir(parents=True, exist_ok=True)
+        fake_repaud.write_bytes(b"temp")
+        fake_default_cov = cfg.files_dir / "42" / "default_cover.jpg"
+        fake_default_cov.write_bytes(b"keep")
+        sess_before_close = await db.get_session(sid)
+        assert sess_before_close is not None
+        sess_before_close.state["replace_audio_path"] = str(fake_repaud)
+        sess_before_close.state["cover_path"] = str(fake_default_cov)
+        await db.save_session(sess_before_close)
+
         await handle_update(app, {"update_id": 14, "callback_query": {"id": "c", "from": {"id": 42}, "data": f"v:{sid}:close", "message": {"message_id": ed_mid, "chat": {"id": 42}}}})
         assert await db.get_session(sid) is None
+        assert not fake_repaud.exists(), "Session-owned repaud file should be deleted on close"
+        assert fake_default_cov.exists(), "Shared default_cover.jpg must NOT be deleted on session close"
+        assert f"s:{sid}" not in app._session_locks, "Session lock should be released on close"
+
+        # Verify stale session TTL cleanup
+        stale_sess = await db.create_session(
+            user_id=42, chat_id=42, message_id=999, file_id=recs[0].id, editor_type="video", state={}
+        )
+        await db.conn.execute("UPDATE editor_sessions SET updated_at = 1.0 WHERE sid = ?", (stale_sess.sid,))
+        await db.conn.commit()
+        removed_cnt = await db.cleanup_stale_sessions(ttl_hours=1)
+        assert removed_cnt == 1 and await db.get_session(stale_sess.sid) is None
+
+        # Verify deterministic md5 slug for custom outros
+        custom_outro = tmp / "custom_outros" / "Custom_Clip.mp4"
+        shutil.copy(tmp / "sample.mp4", custom_outro)
+        await outros.refresh()
+        import hashlib
+        expected_slug = f"c_{hashlib.md5(b'Custom_Clip.mp4').hexdigest()[:8]}"
+        assert outros.get(expected_slug) is not None, f"Expected deterministic md5 slug {expected_slug}"
 
         # 3. Forwarded Bot API 10.5 Rich Message containing an embedded video block (e.g. forwarded from TikTokHataniBot)
         await handle_update(app, {

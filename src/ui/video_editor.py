@@ -17,6 +17,7 @@ import json
 from math import ceil
 from typing import Any
 
+import settings
 from ..db import EditorSession, MediaRecord
 from ..media.filters import (
     CIRCLE_ALIGN_LABELS,
@@ -284,7 +285,7 @@ def _build_main_video_view(
     total_dur = eff_dur + (outro_spec.duration if outro_spec else 0.0)
 
     if fmt == "circle":
-        if total_dur > 60.5:
+        if total_dur > settings.CIRCLE_WARN_DURATION_SEC:
             blocks.append(
                 paragraph(
                     "⚠️ Кружок: максимум 60 с, будет использован фрагмент 0:00–1:00. "
@@ -327,7 +328,7 @@ def _build_main_video_view(
         blocks.append(button_row([btn("✅ Создать: 🎬 Видео", f"v:{sid}:go", style="success")]))
 
     elif fmt == "gif":
-        if total_dur > 30.5:
+        if total_dur > settings.GIF_WARN_DURATION_SEC:
             blocks.append(
                 paragraph(
                     "⚠️ GIF: максимум 30 с, будет использован фрагмент 0:00–0:30. "
@@ -418,7 +419,7 @@ def _build_outro_submenu(sess: EditorSession, outros: OutroManager, page: int) -
     sid = sess.sid
     cur = str(sess.state.get("outro", "none"))
     items = outros.catalog
-    per_page = 8
+    per_page = settings.OUTROS_PAGE_SIZE
     total_pages = max(1, ceil(len(items) / per_page))
     page = max(0, min(page, total_pages - 1))
     chunk = items[page * per_page : (page + 1) * per_page]

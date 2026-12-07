@@ -9,24 +9,19 @@ Outro effects manager ("✨ Эффект в конце").
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+import settings
 from .probe import probe_media
 
 log = logging.getLogger(__name__)
 
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
-FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-]
-
 
 def _pick_font() -> str:
-    for p in FONT_CANDIDATES:
+    for p in settings.FONT_CANDIDATES:
         if Path(p).exists():
             return p
     return ""
@@ -85,8 +80,9 @@ async def _generate_builtin_outro(slug: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".tmp.mp4")
 
-    # Standardize all built-in clips to 720x720 30fps stereo 44.1kHz H.264/AAC
-    w, h, fps = 720, 720, 30
+    # Standardize all built-in clips to configured size/fps/codec
+    w = h = settings.OUTRO_BUILTIN_SIZE
+    fps = settings.VIDEO_FPS
     dur = next((o.duration for o in BUILTIN_OUTROS if o.slug == slug), 2.0)
 
     if slug == "explosion":
@@ -213,8 +209,8 @@ async def _generate_builtin_outro(slug: str, dest: Path) -> Path:
         "-y",
         "-f", "lavfi", "-i", vf,
         "-f", "lavfi", "-i", af,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
+        "-c:v", "libx264", "-preset", settings.FFMPEG_PRESET, "-crf", str(settings.VIDEO_CRF), "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", settings.AAC_BITRATE, "-ac", "2", "-ar", str(settings.AUDIO_SAMPLE_RATE),
         "-shortest", "-movflags", "+faststart",
         str(tmp),
         stdout=asyncio.subprocess.PIPE,
@@ -242,10 +238,10 @@ class OutroManager:
         # 1. Load custom clips dropped into assets/outros/
         if self.custom_dir.exists():
             for p in sorted(self.custom_dir.iterdir()):
-                if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
+                if p.is_file() and p.suffix.lower() in settings.OUTRO_VIDEO_EXTS:
                     try:
                         pr = await probe_media(p)
-                        slug = f"c_{abs(hash(p.name)) % 100000:05d}"
+                        slug = f"c_{hashlib.md5(p.name.encode('utf-8')).hexdigest()[:8]}"
                         title = p.stem.replace("_", " ").strip()
                         items.append(OutroSpec(slug=slug, title=title, duration=round(pr.duration, 1), custom_path=p))
                         seen_titles.add(title.lower())

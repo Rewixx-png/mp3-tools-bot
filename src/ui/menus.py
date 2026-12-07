@@ -7,6 +7,7 @@ from __future__ import annotations
 from math import ceil
 from typing import Any
 
+import settings
 from ..db import MediaRecord, UserSettings
 from ..media.probe import format_duration
 from ..rich import (
@@ -203,7 +204,7 @@ def build_my_files_menu(
     total: int,
     page: int,
     *,
-    page_size: int = 8,
+    page_size: int = settings.FILES_PAGE_SIZE,
 ) -> dict[str, Any]:
     blocks: list[dict[str, Any]] = [heading("📼 Мои файлы", size=3)]
 

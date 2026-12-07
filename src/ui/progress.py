@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import settings
 from ..media.filters import (
     AUDIO_8D_MAP,
     BASSBOOST_STYLE_MAP,
@@ -47,7 +48,7 @@ class ProgressSnapshot:
     effects_summary: list[str] = field(default_factory=list)
 
 
-def render_progress_bar(percent: float | None, width: int = 16) -> str:
+def render_progress_bar(percent: float | None, width: int = settings.PROGRESS_BAR_WIDTH) -> str:
     """Render a crisp monospace progress bar with percentage."""
     if percent is None:
         return f"[{'▓' * 4}{'░' * (width - 4)}]  ..."
@@ -230,7 +231,7 @@ class LiveProgressReporter:
         *,
         chat_action: str | None = None,
         effects_summary: list[str] | None = None,
-        min_interval: float = 1.2,
+        min_interval: float = settings.PROGRESS_EDIT_INTERVAL_SEC,
     ) -> None:
         self.api = api
         self.chat_id = chat_id
@@ -333,7 +334,7 @@ class LiveProgressReporter:
         if not self.chat_action:
             return
         now = time.monotonic()
-        if force or (now - self._last_action_at) >= 4.5:
+        if force or (now - self._last_action_at) >= settings.CHAT_ACTION_INTERVAL_SEC:
             self._last_action_at = now
             try:
                 await self.api.send_chat_action(self.chat_id, self.chat_action)

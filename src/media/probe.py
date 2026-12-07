@@ -17,6 +17,8 @@ from PIL import Image
 from mutagen import File as MutagenFile
 from mutagen.flac import Picture
 
+import settings
+
 
 @dataclass
 class MediaProbe:
@@ -206,7 +208,7 @@ def extract_audio_tags_and_cover(audio_path: Path, cover_dest: Path) -> tuple[st
 
         if img_bytes:
             im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-            im.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
+            im.thumbnail((settings.COVER_MAX_DIM, settings.COVER_MAX_DIM), Image.Resampling.LANCZOS)
             cover_dest.parent.mkdir(parents=True, exist_ok=True)
             im.save(cover_dest, format="JPEG", quality=90)
             saved_cover = cover_dest
@@ -289,6 +291,6 @@ def parse_time_interval(raw: str, max_duration: float) -> tuple[float, float]:
         end = min(end, max_duration)
     if start >= end:
         raise ValueError("Начало интервала должно быть меньше конца.")
-    if end - start < 0.5:
-        raise ValueError("Слишком короткий фрагмент (минимум 0.5 сек).")
+    if end - start < settings.MIN_TRIM_DURATION_SEC:
+        raise ValueError(f"Слишком короткий фрагмент (минимум {settings.MIN_TRIM_DURATION_SEC:g} сек).")
     return round(start, 2), round(end, 2)

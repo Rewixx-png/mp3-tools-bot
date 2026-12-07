@@ -18,6 +18,8 @@ from typing import Any
 
 import aiohttp
 
+import settings
+
 log = logging.getLogger(__name__)
 
 
@@ -56,8 +58,8 @@ class BotAPI:
     def __init__(
         self,
         token: str,
-        api_url: str = "https://api.telegram.org",
-        timeout_sec: float = 120.0,
+        api_url: str = settings.DEFAULT_BOT_API_URL,
+        timeout_sec: float = settings.HTTP_TIMEOUT_SEC,
     ) -> None:
         self.token = token
         self.api_url = api_url.rstrip("/")
@@ -68,7 +70,7 @@ class BotAPI:
 
     async def start(self) -> None:
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(limit=30)
+            connector = aiohttp.TCPConnector(limit=settings.HTTP_CONNECTION_LIMIT)
             self._session = aiohttp.ClientSession(connector=connector, timeout=self._timeout)
 
     async def close(self) -> None:
@@ -89,7 +91,7 @@ class BotAPI:
         files: dict[str, UploadFile] | None = None,
         *,
         timeout: float | None = None,
-        retries: int = 2,
+        retries: int = settings.API_MAX_RETRIES,
     ) -> Any:
         url = f"{self.base_url}/{method}"
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
@@ -156,7 +158,7 @@ class BotAPI:
     async def get_updates(
         self,
         offset: int | None = None,
-        timeout: int = 30,
+        timeout: int = settings.POLLING_TIMEOUT_SEC,
         allowed_updates: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         return await self.call(
@@ -300,7 +302,7 @@ class BotAPI:
         if thumbnail_path and thumbnail_path.exists():
             files["thumbnail"] = UploadFile(thumbnail_path, "thumb.jpg", "image/jpeg")
             params["thumbnail"] = "attach://thumbnail"
-        return await self.call("sendVideoNote", params, files=files, timeout=300.0)
+        return await self.call("sendVideoNote", params, files=files, timeout=settings.MEDIA_UPLOAD_TIMEOUT_SEC)
 
     async def send_video(
         self,
@@ -331,7 +333,7 @@ class BotAPI:
         if thumbnail_path and thumbnail_path.exists():
             files["thumbnail"] = UploadFile(thumbnail_path, "thumb.jpg", "image/jpeg")
             params["thumbnail"] = "attach://thumbnail"
-        return await self.call("sendVideo", params, files=files, timeout=300.0)
+        return await self.call("sendVideo", params, files=files, timeout=settings.MEDIA_UPLOAD_TIMEOUT_SEC)
 
     async def send_animation(
         self,
@@ -360,7 +362,7 @@ class BotAPI:
         if thumbnail_path and thumbnail_path.exists():
             files["thumbnail"] = UploadFile(thumbnail_path, "thumb.jpg", "image/jpeg")
             params["thumbnail"] = "attach://thumbnail"
-        return await self.call("sendAnimation", params, files=files, timeout=300.0)
+        return await self.call("sendAnimation", params, files=files, timeout=settings.MEDIA_UPLOAD_TIMEOUT_SEC)
 
     async def send_voice(
         self,
@@ -380,7 +382,7 @@ class BotAPI:
             "caption": caption,
             "reply_markup": reply_markup,
         }
-        return await self.call("sendVoice", params, files=files, timeout=300.0)
+        return await self.call("sendVoice", params, files=files, timeout=settings.MEDIA_UPLOAD_TIMEOUT_SEC)
 
     async def send_audio(
         self,
@@ -408,7 +410,7 @@ class BotAPI:
         if thumbnail_path and thumbnail_path.exists():
             files["thumbnail"] = UploadFile(thumbnail_path, "thumb.jpg", "image/jpeg")
             params["thumbnail"] = "attach://thumbnail"
-        return await self.call("sendAudio", params, files=files, timeout=300.0)
+        return await self.call("sendAudio", params, files=files, timeout=settings.MEDIA_UPLOAD_TIMEOUT_SEC)
 
     # ── File Download ─────────────────────────────────────────────────────────
 
@@ -440,12 +442,12 @@ class BotAPI:
 
         url = f"{self.file_base_url}/{remote_path.lstrip('/')}"
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=300.0)) as resp:
+        async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=settings.MEDIA_UPLOAD_TIMEOUT_SEC)) as resp:
             resp.raise_for_status()
             total_sz = int(resp.headers.get("Content-Length") or 0) or expected_total
             downloaded = 0
             with open(dest_path, "wb") as out:
-                async for chunk in resp.content.iter_chunked(65536):
+                async for chunk in resp.content.iter_chunked(settings.DOWNLOAD_CHUNK_BYTES):
                     out.write(chunk)
                     downloaded += len(chunk)
                     if on_progress:

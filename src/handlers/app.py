@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import settings
 from ..config import Config
 from ..db import Database, EditorSession, MediaRecord
 from ..media.outros import OutroManager
@@ -42,6 +43,7 @@ class BotApp:
         self.outros = outros
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._rendering: set[str] = set()
+        self._render_semaphore = asyncio.Semaphore(max(1, config.max_concurrent_renders))
 
     def lock_for(self, key: str) -> asyncio.Lock:
         lock = self._session_locks.get(key)
@@ -49,6 +51,11 @@ class BotApp:
             lock = asyncio.Lock()
             self._session_locks[key] = lock
         return lock
+
+    def release_lock(self, key: str) -> None:
+        lock = self._session_locks.get(key)
+        if lock is not None and not lock.locked():
+            self._session_locks.pop(key, None)
 
     def is_rendering(self, sid: str) -> bool:
         return sid in self._rendering
@@ -213,7 +220,8 @@ class BotApp:
             "voice": "🎤 Голосовое",
             "mp3": "🎵 MP3",
         }
-        title = "👁 Превью (5 сек)" if preview_only else f"Создание: {title_labels.get(fmt, 'файл')}"
+        prev_sec = int(settings.VIDEO_PREVIEW_DURATION_SEC)
+        title = f"👁 Превью ({prev_sec} сек)" if preview_only else f"Создание: {title_labels.get(fmt, 'файл')}"
         effects = summarize_video_effects(sess.state, self.outros)
         reporter = LiveProgressReporter(
             self.api,
@@ -222,7 +230,8 @@ class BotApp:
             chat_action=action_map.get(fmt, "upload_video"),
             effects_summary=effects,
         )
-        await reporter.start("🔧 Подготовка FFmpeg", percent=1.0)
+        queued = self._render_semaphore.locked()
+        await reporter.start("⏳ В очереди на обработку..." if queued else "🔧 Подготовка FFmpeg", percent=0.0 if queued else 1.0)
 
         work_dir = self.config.tmp_dir / f"job_{sess.sid}_{uuid.uuid4().hex[:6]}"
         dismiss_kb = (
@@ -245,16 +254,19 @@ class BotApp:
             )
 
         try:
-            res = await render_video(
-                Path(rec.local_path),
-                work_dir,
-                duration=rec.duration,
-                has_audio=rec.has_audio,
-                state=sess.state,
-                outros=self.outros,
-                preview_only=preview_only,
-                on_progress=_on_render_progress,
-            )
+            async with self._render_semaphore:
+                if queued:
+                    await reporter.update(stage="🔧 Подготовка FFmpeg", percent=1.0, force=True)
+                res = await render_video(
+                    Path(rec.local_path),
+                    work_dir,
+                    duration=rec.duration,
+                    has_audio=rec.has_audio,
+                    state=sess.state,
+                    outros=self.outros,
+                    preview_only=preview_only,
+                    on_progress=_on_render_progress,
+                )
 
             out_size = res.path.stat().st_size if res.path.exists() else None
             res_info = (
@@ -275,7 +287,7 @@ class BotApp:
                     sess.chat_id,
                     res.path,
                     duration=res.duration,
-                    length=res.width or 512,
+                    length=res.width or settings.CIRCLE_SIZE,
                     thumbnail_path=res.thumbnail_path,
                     reply_markup=dismiss_kb,
                 )
@@ -287,7 +299,7 @@ class BotApp:
                     width=res.width or None,
                     height=res.height or None,
                     has_spoiler=bool(sess.state.get("has_spoiler")) and not preview_only,
-                    caption="👁 Превью (5 сек)" if preview_only else None,
+                    caption=f"👁 Превью ({prev_sec} сек)" if preview_only else None,
                     thumbnail_path=res.thumbnail_path,
                     reply_markup=dismiss_kb,
                 )
@@ -298,7 +310,7 @@ class BotApp:
                     duration=res.duration,
                     width=res.width or None,
                     height=res.height or None,
-                    caption="👁 Превью (5 сек)" if preview_only else None,
+                    caption=f"👁 Превью ({prev_sec} сек)" if preview_only else None,
                     thumbnail_path=res.thumbnail_path,
                     reply_markup=dismiss_kb,
                 )
@@ -334,7 +346,8 @@ class BotApp:
             chat_action=action,
             effects_summary=effects,
         )
-        await reporter.start("🔧 Подготовка FFmpeg", percent=1.0)
+        queued = self._render_semaphore.locked()
+        await reporter.start("⏳ В очереди на обработку..." if queued else "🔧 Подготовка FFmpeg", percent=0.0 if queued else 1.0)
         work_dir = self.config.tmp_dir / f"job_{sess.sid}_{uuid.uuid4().hex[:6]}"
 
         async def _on_render_progress(ev: RenderProgress) -> None:
@@ -351,13 +364,16 @@ class BotApp:
             )
 
         try:
-            res = await render_audio(
-                Path(rec.local_path),
-                work_dir,
-                duration=rec.duration,
-                state=sess.state,
-                on_progress=_on_render_progress,
-            )
+            async with self._render_semaphore:
+                if queued:
+                    await reporter.update(stage="🔧 Подготовка FFmpeg", percent=1.0, force=True)
+                res = await render_audio(
+                    Path(rec.local_path),
+                    work_dir,
+                    duration=rec.duration,
+                    state=sess.state,
+                    on_progress=_on_render_progress,
+                )
             out_size = res.path.stat().st_size if res.path.exists() else None
             await reporter.update(
                 stage="📤 Отправка в Telegram",
@@ -373,7 +389,10 @@ class BotApp:
                 artist = sess.state.get("artist")
                 title = sess.state.get("title") or Path(rec.original_name).stem
                 safe_name = f"{artist} - {title}" if artist else title
-                safe_name = "".join(c for c in safe_name if c not in '/\\:*?"<>|').strip()[:80] or "track"
+                safe_name = (
+                    "".join(c for c in safe_name if c not in '/\\:*?"<>|').strip()[: settings.MAX_FILENAME_LEN]
+                    or "track"
+                )
                 final_named = res.path.with_name(f"{safe_name}.mp3")
                 res.path.rename(final_named)
                 await self.api.send_audio(

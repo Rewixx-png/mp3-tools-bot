@@ -9,10 +9,11 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+import settings
 from .filters import build_circle_graph, build_video_scale_filters, build_video_transform_list
 
 
-def apply_circle_mask(src_img: Path, dest_jpg: Path, size: int = 512) -> Path:
+def apply_circle_mask(src_img: Path, dest_jpg: Path, size: int = settings.CIRCLE_SIZE) -> Path:
     """
     Mask a square image into a crisp antialiased circle on a clean white canvas
     (matches Telegram's RichBlockPhoto circle preview aesthetic).
@@ -35,14 +36,14 @@ def apply_circle_mask(src_img: Path, dest_jpg: Path, size: int = 512) -> Path:
     return dest_jpg
 
 
-def make_telegram_thumbnail(src_img: Path, dest_jpg: Path, max_dim: int = 320) -> Path:
-    """Create a Telegram-compliant JPEG thumbnail (<= 320x320, < 200 KB)."""
+def make_telegram_thumbnail(src_img: Path, dest_jpg: Path, max_dim: int = settings.THUMBNAIL_MAX_DIM) -> Path:
+    """Create a Telegram-compliant JPEG thumbnail (<= max_dim, < THUMBNAIL_MAX_BYTES)."""
     im = Image.open(src_img).convert("RGB")
     im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
     dest_jpg.parent.mkdir(parents=True, exist_ok=True)
-    for q in (85, 70, 55):
+    for q in settings.THUMBNAIL_QUALITIES:
         im.save(dest_jpg, format="JPEG", quality=q, optimize=True)
-        if dest_jpg.stat().st_size <= 195_000:
+        if dest_jpg.stat().st_size <= settings.THUMBNAIL_MAX_BYTES:
             break
     return dest_jpg
 
@@ -87,7 +88,7 @@ async def generate_video_preview_image(
             build_circle_graph(
                 in_lbl,
                 "out",
-                size=512,
+                size=settings.CIRCLE_SIZE,
                 fit_mode=circle_fit,
                 align=circle_align,
                 bg_mode=circle_bg,
@@ -105,7 +106,7 @@ async def generate_video_preview_image(
         ]
     else:
         vf_list = list(transforms)
-        vf_list.extend(build_video_scale_filters(video_stretch, max_dim=900, ensure_even=False))
+        vf_list.extend(build_video_scale_filters(video_stretch, max_dim=settings.PREVIEW_IMAGE_MAX_DIM, ensure_even=False))
         cmd = [
             "ffmpeg", "-y",
             "-ss", f"{seek:.2f}",
@@ -138,7 +139,7 @@ async def generate_video_preview_image(
             )
 
     if fmt == "circle":
-        apply_circle_mask(raw_frame, dest_jpg, size=512)
+        apply_circle_mask(raw_frame, dest_jpg, size=settings.CIRCLE_SIZE)
         raw_frame.unlink(missing_ok=True)
     else:
         raw_frame.replace(dest_jpg)

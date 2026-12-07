@@ -14,6 +14,7 @@ from typing import Any
 
 from mutagen.id3 import APIC, ID3, TIT2, TPE1, ID3NoHeaderError
 
+import settings
 from .filters import (
     SLOWED_SPEED_MULT,
     VIDEO_SOUND_VOLUME,
@@ -315,8 +316,8 @@ async def render_audio(
         cmd += [
             "-vn",
             "-c:a", "libopus",
-            "-b:a", "96k" if channels == "2" else "64k",
-            "-ar", "48000",
+            "-b:a", settings.OPUS_STEREO_BITRATE if channels == "2" else settings.OPUS_MONO_BITRATE,
+            "-ar", str(settings.OPUS_SAMPLE_RATE),
             "-ac", channels,
             "-application", "audio",
             str(out_path),
@@ -338,15 +339,15 @@ async def render_audio(
     cmd += [
         "-vn",
         "-c:a", "libmp3lame",
-        "-b:a", "256k",
-        "-ar", "44100",
+        "-b:a", settings.MP3_BITRATE,
+        "-ar", str(settings.AUDIO_SAMPLE_RATE),
         "-ac", "2",
         str(out_path),
     ]
     await _run_ffmpeg_with_progress(
         cmd,
         "audio->mp3",
-        stage="🎵 Кодирование MP3 (256 kbps)",
+        stage=f"🎵 Кодирование MP3 ({settings.MP3_BITRATE})",
         expected_duration=expected_out_dur,
         pct_start=4.0,
         pct_end=90.0,
@@ -452,7 +453,11 @@ async def render_video(
         if fmt == "voice":
             out_path = work_dir / "video_voice.ogg"
             channels = "2" if underwater_cfg.mode != "none" else "1"
-            cmd += ["-vn", "-c:a", "libopus", "-b:a", "96k" if channels == "2" else "64k", "-ar", "48000", "-ac", channels, str(out_path)]
+            cmd += [
+                "-vn", "-c:a", "libopus",
+                "-b:a", settings.OPUS_STEREO_BITRATE if channels == "2" else settings.OPUS_MONO_BITRATE,
+                "-ar", str(settings.OPUS_SAMPLE_RATE), "-ac", channels, str(out_path),
+            ]
             await _run_ffmpeg_with_progress(
                 cmd,
                 "video->voice",
@@ -464,11 +469,15 @@ async def render_video(
             )
         else:
             out_path = work_dir / "video_audio.mp3"
-            cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", "256k", "-ar", "44100", "-ac", "2", str(out_path)]
+            cmd += [
+                "-vn", "-c:a", "libmp3lame",
+                "-b:a", settings.MP3_BITRATE,
+                "-ar", str(settings.AUDIO_SAMPLE_RATE), "-ac", "2", str(out_path),
+            ]
             await _run_ffmpeg_with_progress(
                 cmd,
                 "video->mp3",
-                stage="🎵 Извлечение MP3 (256 kbps)",
+                stage=f"🎵 Извлечение MP3 ({settings.MP3_BITRATE})",
                 expected_duration=expected_aud_dur,
                 pct_start=4.0,
                 pct_end=94.0,
@@ -483,11 +492,11 @@ async def render_video(
     outro_dur = outro_spec.duration if outro_spec else 0.0
 
     if preview_only:
-        max_out = 5.0
+        max_out = settings.VIDEO_PREVIEW_DURATION_SEC
     elif fmt == "gif":
-        max_out = max(1.0, 30.0 - outro_dur)
+        max_out = max(1.0, settings.GIF_MAX_DURATION_SEC - outro_dur)
     elif fmt == "circle":
-        max_out = max(1.0, 59.5 - outro_dur)
+        max_out = max(1.0, settings.CIRCLE_MAX_DURATION_SEC - outro_dur)
     else:
         max_out = None
 
@@ -539,31 +548,31 @@ async def render_video(
             build_circle_graph(
                 v_in,
                 "v_sq",
-                size=512,
+                size=settings.CIRCLE_SIZE,
                 fit_mode=circle_fit,
                 align=circle_align,
                 bg_mode=circle_bg,
             )
         )
-        fc_parts.append("[v_sq]fps=30,format=yuv420p[vout]")
+        fc_parts.append(f"[v_sq]fps={settings.CIRCLE_FPS},format=yuv420p[vout]")
     elif fmt == "gif":
-        v_steps.extend(build_video_scale_filters(video_stretch, max_dim=720, ensure_even=True))
+        v_steps.extend(build_video_scale_filters(video_stretch, max_dim=settings.GIF_MAX_DIM, ensure_even=True))
         if fade_in > 0.0:
             v_steps.append(f"fade=t=in:st=0:d={fade_in:.3f}:color=black")
         if fade_out > 0.0:
             fo_st = max(0.0, expected_main_dur - fade_out)
             v_steps.append(f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:color=black")
-        v_steps.append("fps=24,format=yuv420p")
+        v_steps.append(f"fps={settings.GIF_FPS},format=yuv420p")
         fc_parts.append(f"[0:v]{','.join(v_steps)}[vout]")
     else:  # video
-        v_steps.extend(build_video_scale_filters(video_stretch, max_dim=1280, ensure_even=True))
+        v_steps.extend(build_video_scale_filters(video_stretch, max_dim=settings.VIDEO_MAX_DIM, ensure_even=True))
         if fade_in > 0.0:
             v_steps.append(f"fade=t=in:st=0:d={fade_in:.3f}:color=black")
         if fade_out > 0.0:
             fo_st = max(0.0, expected_main_dur - fade_out)
             v_steps.append(f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:color=black")
         if outro_spec is not None:
-            v_steps.append("fps=30")
+            v_steps.append(f"fps={settings.VIDEO_FPS}")
         v_steps.append("format=yuv420p")
         fc_parts.append(f"[0:v]{','.join(v_steps)}[vout]")
 
@@ -585,7 +594,7 @@ async def render_video(
             if fade_out > 0.0:
                 fo_st = max(0.0, expected_main_dur - fade_out)
                 post_af.append(f"afade=t=out:st={fo_st:.3f}:d={fade_out:.3f}:curve=qsin")
-        post_af.append("aresample=44100,aformat=channel_layouts=stereo")
+        post_af.append(f"aresample={settings.AUDIO_SAMPLE_RATE},aformat=channel_layouts=stereo")
         af_graph = build_audio_filtergraph(
             a_src,
             "aout",
@@ -600,35 +609,47 @@ async def render_video(
         assert af_graph is not None
         fc_parts.append(af_graph)
         map_args += ["-map", "[aout]"]
-        audio_codec_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-shortest"]
+        audio_codec_args = [
+            "-c:a", "aac", "-b:a", settings.AAC_BITRATE,
+            "-ac", "2", "-ar", str(settings.AUDIO_SAMPLE_RATE), "-shortest",
+        ]
     elif need_audio_track:
         # Outro has audio, main video is silent -> inject bounded silent audio stream
         expected_dur = max(0.5, (raw_len if raw_len is not None else max(0.5, duration - ss)) / max(0.25, speed))
-        fc_parts.append(f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{expected_dur:.3f}[aout]")
+        fc_parts.append(
+            f"anullsrc=channel_layout=stereo:sample_rate={settings.AUDIO_SAMPLE_RATE},atrim=0:{expected_dur:.3f}[aout]"
+        )
         map_args += ["-map", "[aout]"]
-        audio_codec_args = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-shortest"]
+        audio_codec_args = [
+            "-c:a", "aac", "-b:a", settings.AAC_BITRATE,
+            "-ac", "2", "-ar", str(settings.AUDIO_SAMPLE_RATE), "-shortest",
+        ]
     else:
         audio_codec_args = ["-an"]
 
-    crf = "26" if preview_only else ("25" if fmt in ("circle", "gif") else "23")
+    crf = str(
+        settings.PREVIEW_CRF
+        if preview_only
+        else (settings.CIRCLE_CRF if fmt == "circle" else (settings.GIF_CRF if fmt == "gif" else settings.VIDEO_CRF))
+    )
     cmd = [
         "ffmpeg", "-y",
         *inputs,
         "-filter_complex", ";".join(fc_parts),
         *map_args,
         "-c:v", "libx264",
-        "-preset", "ultrafast" if preview_only else "veryfast",
+        "-preset", settings.FFMPEG_PREVIEW_PRESET if preview_only else settings.FFMPEG_PRESET,
         "-crf", crf,
         *audio_codec_args,
         "-movflags", "+faststart",
         str(main_out),
     ]
     if preview_only:
-        stage1_label = "👁 Рендер превью (5 сек)"
+        stage1_label = f"👁 Рендер превью ({int(settings.VIDEO_PREVIEW_DURATION_SEC)} сек)"
     elif outro_spec is not None:
         stage1_label = "🎞 Кодирование основы (1/2)"
     elif fmt == "circle":
-        stage1_label = "⭕ Кодирование кружка (512×512)"
+        stage1_label = f"⭕ Кодирование кружка ({settings.CIRCLE_SIZE}×{settings.CIRCLE_SIZE})"
     elif fmt == "gif":
         stage1_label = "🎞 Кодирование GIF"
     else:
@@ -659,9 +680,9 @@ async def render_video(
         outro_path = await outros.resolve_path(outro_spec.slug)
         main_probe = await probe_media(main_out)
         outro_probe = await probe_media(outro_path)
-        tw = main_probe.width or 512
-        th = main_probe.height or 512
-        fps_target = 24 if fmt == "gif" else 30
+        tw = main_probe.width or settings.CIRCLE_SIZE
+        th = main_probe.height or settings.CIRCLE_SIZE
+        fps_target = settings.GIF_FPS if fmt == "gif" else settings.VIDEO_FPS
 
         merged_out = work_dir / f"final_{fmt}.mp4"
         outro_v = (
@@ -679,16 +700,17 @@ async def render_video(
                 "-i", str(outro_path),
                 "-filter_complex", fc,
                 "-map", "[vcat]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", settings.FFMPEG_PRESET, "-crf", str(settings.GIF_CONCAT_CRF), "-pix_fmt", "yuv420p",
                 "-an", "-movflags", "+faststart",
                 str(merged_out),
             ]
         else:
+            sr = settings.AUDIO_SAMPLE_RATE
             if outro_probe.has_audio:
-                outro_a = "[1:a]aresample=44100,aformat=channel_layouts=stereo[oa]"
+                outro_a = f"[1:a]aresample={sr},aformat=channel_layouts=stereo[oa]"
             else:
-                outro_a = f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{max(0.5, outro_probe.duration):.2f}[oa]"
-            main_a = "[0:a]aresample=44100,aformat=channel_layouts=stereo[ma]"
+                outro_a = f"anullsrc=channel_layout=stereo:sample_rate={sr},atrim=0:{max(0.5, outro_probe.duration):.2f}[oa]"
+            main_a = f"[0:a]aresample={sr},aformat=channel_layouts=stereo[ma]"
             fc = f"{main_v};{outro_v};{main_a};{outro_a};[mv][ma][ov][oa]concat=n=2:v=1:a=1[vcat][acat]"
             cat_cmd = [
                 "ffmpeg", "-y",
@@ -696,8 +718,8 @@ async def render_video(
                 "-i", str(outro_path),
                 "-filter_complex", fc,
                 "-map", "[vcat]", "-map", "[acat]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
+                "-c:v", "libx264", "-preset", settings.FFMPEG_PRESET, "-crf", str(settings.VIDEO_CRF), "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", settings.AAC_BITRATE, "-ac", "2", "-ar", str(sr),
                 "-movflags", "+faststart",
                 str(merged_out),
             ]
@@ -783,7 +805,7 @@ def effective_visual_duration(
             if spec:
                 outro_dur = spec.duration
     if fmt == "gif":
-        eff = min(eff, max(1.0, 30.0 - outro_dur))
+        eff = min(eff, max(1.0, settings.GIF_MAX_DURATION_SEC - outro_dur))
     elif fmt == "circle":
-        eff = min(eff, max(1.0, 59.5 - outro_dur))
-    return max(0.5, round(eff, 2))
+        eff = min(eff, max(1.0, settings.CIRCLE_MAX_DURATION_SEC - outro_dur))
+    return max(settings.MIN_TRIM_DURATION_SEC, round(eff, 2))
